@@ -242,18 +242,21 @@ class TrajectoryStore:
                 f"{self.path}"
             )
 
-        records = dict(self._records)
+        delta: dict[TrajectoryKey, dict[str, Any]] = {}
         line_count = self._line_count
         for raw_line in appended[:-1].split(b"\n"):
             line_count += 1
             key, payload = self._parse_line(raw_line, line_count)
-            existing = records.get(key)
+            existing = delta.get(key)
+            if existing is None:
+                existing = self._records.get(key)
             if existing is not None and _canonical_json(existing) != _canonical_json(payload):
                 raise ArtifactCorruptionError(
                     f"conflicting duplicate trajectory key {key!r} at line {line_count}"
                 )
-            records.setdefault(key, payload)
-        self._records = records
+            if existing is None:
+                delta[key] = payload
+        self._records.update(delta)
         self._line_count = line_count
         self._offset = stat.st_size
 

@@ -167,6 +167,37 @@ class TrajectoryStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ArtifactCorruptionError, "conflicting duplicate"):
                 len(first)
 
+    def test_alternating_writers_apply_bounded_deltas_without_copying_indexes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectories.jsonl"
+            first = TrajectoryStore(path, config_hash="config-a")
+            second = TrajectoryStore(path, config_hash="config-a")
+            first_index = first._records
+            second_index = second._records
+
+            for sample_index in range(30):
+                writer, observer = (
+                    (first, second) if sample_index % 2 == 0 else (second, first)
+                )
+                writer.append(_trajectory(sample_index=sample_index))
+                self.assertEqual(len(observer), sample_index + 1)
+                self.assertIs(first._records, first_index)
+                self.assertIs(second._records, second_index)
+
+            stable_keys = set(first._records)
+            valid_delta = _trajectory(sample_index=30).to_dict()
+            invalid_delta = _trajectory(sample_index=31).to_dict()
+            invalid_delta["success"] = "false"
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(valid_delta) + "\n")
+                handle.write(json.dumps(invalid_delta) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            with self.assertRaisesRegex(ArtifactCorruptionError, "success.*bool"):
+                len(first)
+            self.assertEqual(set(first._records), stable_keys)
+            self.assertIs(first._records, first_index)
+
     def test_incremental_sync_rejects_truncation_and_non_newline_tails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trajectories.jsonl"
