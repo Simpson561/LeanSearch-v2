@@ -8,12 +8,17 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from .schema import TrajectoryRecord
+from .schema import (
+    TrajectoryRecord,
+    TrajectoryValidationError,
+    validate_trajectory_payload,
+)
 
 
 PASS_K_VALUES = (1, 8, 16, 32, 64, 128)
 RecordLike = TrajectoryRecord | Mapping[str, Any]
 ProblemKey = tuple[str, str]
+Cohort = dict[str, str]
 
 
 def _field(record: RecordLike, name: str, default: Any = None) -> Any:
@@ -33,6 +38,30 @@ def _group_records(records: Sequence[RecordLike]) -> dict[ProblemKey, list[Recor
     return grouped
 
 
+def _validated_homogeneous_records(
+    records: Sequence[RecordLike],
+) -> tuple[list[dict[str, Any]], Cohort]:
+    if not records:
+        raise ValueError("cannot compute metrics from empty records")
+    validated: list[dict[str, Any]] = []
+    for index, record in enumerate(records):
+        try:
+            validated.append(validate_trajectory_payload(record))
+        except TrajectoryValidationError as error:
+            raise ValueError(
+                f"invalid trajectory record at position {index}: {error}"
+            ) from error
+    cohort: Cohort = {}
+    for field_name in ("stage", "system", "config_hash", "split"):
+        values = sorted({str(record[field_name]) for record in validated})
+        if len(values) != 1:
+            raise ValueError(
+                f"metric input must be homogeneous for {field_name}; found {values}"
+            )
+        cohort[field_name] = values[0]
+    return validated, cohort
+
+
 def _validate_k(k: int) -> None:
     if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
         raise ValueError(f"k must be a positive integer, got {k!r}")
@@ -42,6 +71,14 @@ def _prefix_outcomes(records: Sequence[RecordLike], k: int) -> dict[ProblemKey, 
     _validate_k(k)
     if not records:
         raise ValueError("cannot compute pass@k from empty records")
+
+    validated, _cohort = _validated_homogeneous_records(records)
+    return _prefix_outcomes_validated(validated, k)
+
+
+def _prefix_outcomes_validated(
+    records: Sequence[RecordLike], k: int
+) -> dict[ProblemKey, bool]:
 
     outcomes: dict[ProblemKey, bool] = {}
     for key, problem_records in _group_records(records).items():
@@ -82,6 +119,7 @@ def pass_at_k(records: Sequence[RecordLike], k: int) -> dict[str, Any]:
         "solved": len(solved_keys),
         "rate": len(solved_keys) / len(outcomes),
         "solved_problem_ids": solved_ids,
+        "solved_problem_keys": [list(key) for key in solved_keys],
     }
 
 
@@ -161,8 +199,9 @@ def aggregate_per_problem(records: Sequence[RecordLike]) -> dict[str, dict[str, 
 
     if not records:
         return {}
+    validated, _cohort = _validated_homogeneous_records(records)
     output: dict[str, dict[str, Any]] = {}
-    for (split, problem_id), raw_problem_records in sorted(_group_records(records).items()):
+    for (split, problem_id), raw_problem_records in sorted(_group_records(validated).items()):
         if problem_id in output:
             raise ValueError(
                 f"problem_id {problem_id!r} appears in multiple splits; aggregate one split at a time"
@@ -187,6 +226,7 @@ def aggregate_per_problem(records: Sequence[RecordLike]) -> dict[str, dict[str, 
         timed_out_attempts = sum(bool(_field(record, "timed_out")) for record in problem_records)
         output[problem_id] = {
             "problem_id": problem_id,
+            "problem_key": [split, problem_id],
             "split": split,
             "solved": bool(successful),
             "first_success_sample_index": (
@@ -213,8 +253,21 @@ def _paired_outcomes(
     candidate_records: Sequence[RecordLike],
     k: int,
 ) -> tuple[dict[ProblemKey, bool], dict[ProblemKey, bool]]:
-    reference = _prefix_outcomes(reference_records, k)
-    candidate = _prefix_outcomes(candidate_records, k)
+    _validate_k(k)
+    reference_validated, reference_cohort = _validated_homogeneous_records(
+        reference_records
+    )
+    candidate_validated, candidate_cohort = _validated_homogeneous_records(
+        candidate_records
+    )
+    for field_name in ("stage", "config_hash", "split"):
+        if reference_cohort[field_name] != candidate_cohort[field_name]:
+            raise ValueError(
+                f"paired {field_name} mismatch: {reference_cohort[field_name]!r} != "
+                f"{candidate_cohort[field_name]!r}"
+            )
+    reference = _prefix_outcomes_validated(reference_validated, k)
+    candidate = _prefix_outcomes_validated(candidate_validated, k)
     if set(reference) != set(candidate):
         missing_candidate = sorted(set(reference) - set(candidate))
         missing_reference = sorted(set(candidate) - set(reference))
@@ -222,8 +275,15 @@ def _paired_outcomes(
             "paired problem sets differ: "
             f"missing_candidate={missing_candidate}, missing_reference={missing_reference}"
         )
-    reference_seeds = _prefix_seeds(reference_records, k)
-    candidate_seeds = _prefix_seeds(candidate_records, k)
+    reference_seeds = _sample_seeds(reference_validated)
+    candidate_seeds = _sample_seeds(candidate_validated)
+    if set(reference_seeds) != set(candidate_seeds):
+        missing_candidate = sorted(set(reference_seeds) - set(candidate_seeds))
+        missing_reference = sorted(set(candidate_seeds) - set(reference_seeds))
+        raise ValueError(
+            "paired sample sets differ: "
+            f"missing_candidate={missing_candidate}, missing_reference={missing_reference}"
+        )
     for sample_key in sorted(reference_seeds):
         if reference_seeds[sample_key] != candidate_seeds[sample_key]:
             raise ValueError(
@@ -233,19 +293,20 @@ def _paired_outcomes(
     return reference, candidate
 
 
-def _prefix_seeds(
-    records: Sequence[RecordLike], k: int
+def _sample_seeds(
+    records: Sequence[RecordLike],
 ) -> dict[tuple[str, str, int], int]:
     seeds: dict[tuple[str, str, int], int] = {}
     for record in records:
         sample_index = int(_field(record, "sample_index", -1))
-        if sample_index >= k:
-            continue
         seed = _field(record, "seed")
         if seed is None:
             raise ValueError(f"missing seed for {_problem_key(record)} sample {sample_index}")
         split, problem_id = _problem_key(record)
-        seeds[(split, problem_id, sample_index)] = int(seed)
+        sample_key = (split, problem_id, sample_index)
+        if sample_key in seeds:
+            raise ValueError(f"duplicate paired sample key {sample_key}")
+        seeds[sample_key] = int(seed)
     return seeds
 
 
@@ -273,6 +334,8 @@ def paired_rescue_loss(
         "neither_solved": neither_solved,
         "rescued_problem_ids": [problem_id for _split, problem_id in rescued_keys],
         "lost_problem_ids": [problem_id for _split, problem_id in lost_keys],
+        "rescued_problem_keys": [list(key) for key in rescued_keys],
+        "lost_problem_keys": [list(key) for key in lost_keys],
     }
 
 

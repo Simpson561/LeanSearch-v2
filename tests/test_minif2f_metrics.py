@@ -19,7 +19,10 @@ def _record(
     problem_id: str,
     sample_index: int,
     *,
+    stage: str = "valid_full_pass128",
+    split: str = "valid",
     system: str = "compiler_plus_standard_query",
+    config_hash: str = "config-sha256",
     success: bool = False,
     status: str = "complete",
     compiler_calls: int = 1,
@@ -30,12 +33,12 @@ def _record(
     seed: int | None = None,
 ) -> TrajectoryRecord:
     return TrajectoryRecord(
-        stage="valid_full_pass128",
-        split="valid",
+        stage=stage,
+        split=split,
         problem_id=problem_id,
         system=system,
         sample_index=sample_index,
-        config_hash="config-sha256",
+        config_hash=config_hash,
         seed=10_000 + sample_index if seed is None else seed,
         status=status,
         success=success,
@@ -76,6 +79,10 @@ class PassAtKTests(unittest.TestCase):
                 self.assertEqual(
                     result["solved_problem_ids"],
                     sorted(list(first_successes)[:expected_solved]),
+                )
+                self.assertEqual(
+                    result["solved_problem_keys"],
+                    [["valid", problem_id] for problem_id in result["solved_problem_ids"]],
                 )
 
     def test_empty_missing_duplicate_and_incomplete_prefixes_are_rejected(self) -> None:
@@ -123,6 +130,7 @@ class AggregateTests(unittest.TestCase):
         summary = aggregate_per_problem(records)["algebra_demo"]
 
         self.assertTrue(summary["solved"])
+        self.assertEqual(summary["problem_key"], ["valid", "algebra_demo"])
         self.assertEqual(summary["first_success_sample_index"], 1)
         self.assertEqual(summary["sample_count"], 3)
         self.assertEqual(summary["compiler_calls"], 6)
@@ -138,6 +146,45 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(aggregate_per_problem([]), {})
         with self.assertRaisesRegex(ValueError, "incomplete"):
             aggregate_per_problem([_record("p", 0, status="infrastructure_error")])
+
+    def test_cross_split_aggregation_fails_before_duplicate_ids_can_merge(self) -> None:
+        records = [
+            _record("duplicate_id", 0, split="valid"),
+            _record("different_id", 0, split="test"),
+        ]
+        with self.assertRaisesRegex(ValueError, "homogeneous.*split"):
+            aggregate_per_problem(records)
+
+
+class MetricInputValidationTests(unittest.TestCase):
+    def test_single_system_metrics_reject_mixed_stage_system_and_config(self) -> None:
+        cases = {
+            "stage": {"stage": "valid_50_pass32"},
+            "system": {"system": "compiler_plus_graph_query"},
+            "config_hash": {"config_hash": "different-config"},
+        }
+        for field_name, override in cases.items():
+            with self.subTest(field=field_name):
+                records = [_record("p", 0), _record("p", 1, **override)]
+                with self.assertRaisesRegex(ValueError, rf"homogeneous.*{field_name}"):
+                    pass_at_k(records, 2)
+
+    def test_mapping_inputs_require_exact_trajectory_field_types(self) -> None:
+        valid = _record("p", 0).to_dict()
+        cases = {
+            "missing success": ({key: value for key, value in valid.items() if key != "success"}, "success.*required"),
+            "string success": ({**valid, "success": "false"}, "success.*bool"),
+            "bool sample index": ({**valid, "sample_index": True}, "sample_index.*int"),
+            "invalid status": ({**valid, "status": "failed"}, "status.*complete.*infrastructure_error"),
+            "retrieved results object": ({**valid, "retrieved_results": {}}, "retrieved_results.*list"),
+            "malformed event": ({**valid, "events": [[]]}, "events.*object"),
+            "token usage list": ({**valid, "token_usage": []}, "token_usage.*dict"),
+            "bool token count": ({**valid, "token_usage": {"prompt_tokens": True}}, "token_usage.*int"),
+        }
+        for case_name, (payload, message) in cases.items():
+            with self.subTest(case=case_name):
+                with self.assertRaisesRegex(ValueError, message):
+                    pass_at_k([payload], 1)
 
 
 class PairedMetricTests(unittest.TestCase):
@@ -164,6 +211,8 @@ class PairedMetricTests(unittest.TestCase):
         self.assertEqual(result["net"], 0)
         self.assertEqual(result["rescued_problem_ids"], ["rescued"])
         self.assertEqual(result["lost_problem_ids"], ["lost"])
+        self.assertEqual(result["rescued_problem_keys"], [["valid", "rescued"]])
+        self.assertEqual(result["lost_problem_keys"], [["valid", "lost"]])
 
     def test_paired_bootstrap_is_deterministic_and_resamples_theorems(self) -> None:
         problem_ids = [f"p{i}" for i in range(6)]
@@ -206,6 +255,50 @@ class PairedMetricTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(ValueError, "seed"):
             paired_bootstrap_ci(standard, graph, k=1, n_resamples=10, seed=7)
+
+    def test_paired_metrics_align_all_supplied_sample_keys_and_seeds(self) -> None:
+        standard = [_record("p", 0), _record("p", 1, seed=201)]
+        graph_missing_sample = [
+            _record("p", 0, system="compiler_plus_graph_query")
+        ]
+        with self.assertRaisesRegex(ValueError, "sample sets"):
+            paired_rescue_loss(standard, graph_missing_sample, k=1)
+
+        graph_wrong_later_seed = [
+            _record("p", 0, system="compiler_plus_graph_query"),
+            _record("p", 1, system="compiler_plus_graph_query", seed=202),
+        ]
+        with self.assertRaisesRegex(ValueError, "seed"):
+            paired_rescue_loss(standard, graph_wrong_later_seed, k=1)
+
+    def test_paired_metrics_require_matching_stage_config_and_split(self) -> None:
+        standard = [_record("p", 0)]
+        cases = {
+            "stage": {"stage": "valid_50_pass32"},
+            "config_hash": {"config_hash": "different-config"},
+            "split": {"split": "test"},
+        }
+        for field_name, override in cases.items():
+            with self.subTest(field=field_name):
+                graph = [
+                    _record(
+                        "p",
+                        0,
+                        system="compiler_plus_graph_query",
+                        **override,
+                    )
+                ]
+                with self.assertRaisesRegex(ValueError, rf"paired.*{field_name}"):
+                    paired_rescue_loss(standard, graph, k=1)
+
+    def test_each_paired_side_must_be_homogeneous(self) -> None:
+        standard = [_record("p0", 0), _record("p1", 0)]
+        graph = [
+            _record("p0", 0, system="compiler_plus_graph_query"),
+            _record("p1", 0, system="compiler_plus_standard_query"),
+        ]
+        with self.assertRaisesRegex(ValueError, "homogeneous.*system"):
+            paired_rescue_loss(standard, graph, k=1)
 
 
 class TextualUsageTests(unittest.TestCase):

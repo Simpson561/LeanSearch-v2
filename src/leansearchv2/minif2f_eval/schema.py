@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import math
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Mapping, TypeVar
 
 
@@ -111,6 +112,154 @@ class TrajectoryRecord(JsonRecord):
     model_calls: int = 0
     token_usage: dict[str, int] = field(default_factory=dict)
     elapsed_s: float = 0.0
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "TrajectoryRecord":
+        return cls(**validate_trajectory_payload(payload))
+
+
+class TrajectoryValidationError(ValueError):
+    """Raised when a trajectory payload does not match its durable schema."""
+
+
+TRAJECTORY_STATUSES = frozenset({"complete", "infrastructure_error"})
+_TRAJECTORY_STRING_FIELDS = (
+    "stage",
+    "split",
+    "problem_id",
+    "system",
+    "config_hash",
+    "status",
+    "final_proof",
+    "final_error",
+)
+_TRAJECTORY_NONEMPTY_STRING_FIELDS = (
+    "stage",
+    "split",
+    "problem_id",
+    "system",
+    "config_hash",
+)
+_TRAJECTORY_BOOL_FIELDS = ("success", "timed_out")
+_TRAJECTORY_INT_FIELDS = (
+    "sample_index",
+    "seed",
+    "compiler_calls",
+    "query_calls",
+    "model_calls",
+)
+
+
+def validate_trajectory_payload(
+    record: TrajectoryRecord | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate and return a plain durable ``TrajectoryRecord`` payload.
+
+    Type checks deliberately reject Python's ``bool``-as-``int`` behavior and
+    truthy strings so corrupted JSON cannot change pass/fail metrics.
+    """
+
+    if isinstance(record, TrajectoryRecord):
+        payload = record.to_dict()
+    elif isinstance(record, Mapping):
+        payload = dict(record)
+    else:
+        raise TrajectoryValidationError(
+            f"trajectory payload must be a mapping, got {type(record).__name__}"
+        )
+
+    field_names = {item.name for item in fields(TrajectoryRecord)}
+    missing = sorted(field_names - set(payload))
+    if missing:
+        if len(missing) == 1:
+            raise TrajectoryValidationError(
+                f"trajectory field {missing[0]!r} is required"
+            )
+        raise TrajectoryValidationError(
+            f"trajectory fields are required: {', '.join(missing)}"
+        )
+    unexpected = sorted(set(payload) - field_names)
+    if unexpected:
+        raise TrajectoryValidationError(
+            f"unexpected trajectory fields: {', '.join(unexpected)}"
+        )
+
+    for name in _TRAJECTORY_STRING_FIELDS:
+        if type(payload[name]) is not str:
+            raise TrajectoryValidationError(
+                f"trajectory field {name!r} must be a string, got {type(payload[name]).__name__}"
+            )
+    for name in _TRAJECTORY_NONEMPTY_STRING_FIELDS:
+        if not payload[name]:
+            raise TrajectoryValidationError(
+                f"trajectory field {name!r} must not be empty"
+            )
+    if payload["status"] not in TRAJECTORY_STATUSES:
+        allowed = ", ".join(sorted(TRAJECTORY_STATUSES))
+        raise TrajectoryValidationError(
+            f"trajectory field 'status' must be one of: {allowed}"
+        )
+
+    for name in _TRAJECTORY_BOOL_FIELDS:
+        if type(payload[name]) is not bool:
+            raise TrajectoryValidationError(
+                f"trajectory field {name!r} must be a bool, got {type(payload[name]).__name__}"
+            )
+    for name in _TRAJECTORY_INT_FIELDS:
+        if type(payload[name]) is not int:
+            raise TrajectoryValidationError(
+                f"trajectory field {name!r} must be an int, got {type(payload[name]).__name__}"
+            )
+        if payload[name] < 0:
+            raise TrajectoryValidationError(
+                f"trajectory field {name!r} must be non-negative"
+            )
+
+    for name in ("retrieved_results", "events"):
+        value = payload[name]
+        if type(value) is not list:
+            raise TrajectoryValidationError(
+                f"trajectory field {name!r} must be a list, got {type(value).__name__}"
+            )
+        for index, item in enumerate(value):
+            if type(item) is not dict:
+                raise TrajectoryValidationError(
+                    f"trajectory field {name!r} item {index} must be an object"
+                )
+
+    token_usage = payload["token_usage"]
+    if type(token_usage) is not dict:
+        raise TrajectoryValidationError(
+            f"trajectory field 'token_usage' must be a dict, got {type(token_usage).__name__}"
+        )
+    for name, value in token_usage.items():
+        if type(name) is not str:
+            raise TrajectoryValidationError(
+                "trajectory field 'token_usage' keys must be strings"
+            )
+        if type(value) is not int:
+            raise TrajectoryValidationError(
+                f"trajectory field 'token_usage' value for {name!r} must be an int"
+            )
+        if value < 0:
+            raise TrajectoryValidationError(
+                f"trajectory field 'token_usage' value for {name!r} must be non-negative"
+            )
+
+    elapsed_s = payload["elapsed_s"]
+    if type(elapsed_s) not in (int, float) or not math.isfinite(float(elapsed_s)):
+        raise TrajectoryValidationError(
+            "trajectory field 'elapsed_s' must be a finite number"
+        )
+    if elapsed_s < 0:
+        raise TrajectoryValidationError(
+            "trajectory field 'elapsed_s' must be non-negative"
+        )
+    if payload["status"] == "infrastructure_error" and payload["success"]:
+        raise TrajectoryValidationError(
+            "an infrastructure_error trajectory cannot have success=true"
+        )
+    return payload
 
 
 TrajectoryKey = tuple[str, str, str, str, int, str]

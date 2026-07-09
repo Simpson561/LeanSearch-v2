@@ -15,7 +15,13 @@ from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
-from .schema import TrajectoryKey, TrajectoryRecord, record_key
+from .schema import (
+    TrajectoryKey,
+    TrajectoryRecord,
+    TrajectoryValidationError,
+    record_key,
+    validate_trajectory_payload,
+)
 
 
 class ArtifactCorruptionError(ValueError):
@@ -163,58 +169,101 @@ class TrajectoryStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock_path = self.path.with_name(f"{self.path.name}.lock")
         self._records: dict[TrajectoryKey, dict[str, Any]] = {}
+        self._offset = 0
+        self._line_count = 0
+        self._file_identity: tuple[int, int] | None = None
         with _file_lock(self._lock_path):
-            self._records = self._scan_locked()
+            self._sync_locked()
 
-    def _scan_locked(self) -> dict[TrajectoryKey, dict[str, Any]]:
-        records: dict[TrajectoryKey, dict[str, Any]] = {}
+    def _parse_line(
+        self, raw_line: bytes, line_number: int
+    ) -> tuple[TrajectoryKey, dict[str, Any]]:
+        if not raw_line.strip():
+            raise ArtifactCorruptionError(
+                f"blank trajectory record at line {line_number} in {self.path}"
+            )
+        try:
+            decoded = json.loads(raw_line)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ArtifactCorruptionError(
+                f"invalid trajectory JSON at line {line_number} in {self.path}: {error}"
+            ) from error
+        if not isinstance(decoded, dict):
+            raise ArtifactCorruptionError(
+                f"trajectory line {line_number} is not an object in {self.path}"
+            )
+        try:
+            payload = validate_trajectory_payload(decoded)
+        except TrajectoryValidationError as error:
+            raise ArtifactCorruptionError(
+                f"invalid trajectory schema at line {line_number} in {self.path}: {error}"
+            ) from error
+        found_hash = payload["config_hash"]
+        if found_hash != self.config_hash:
+            raise ConfigHashMismatchError(
+                f"existing config hash {found_hash!r} does not match requested "
+                f"config hash {self.config_hash!r} at line {line_number}"
+            )
+        return record_key(payload), payload
+
+    def _sync_locked(self) -> None:
         if not self.path.exists():
-            return records
-        with self.path.open("r", encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, start=1):
-                if not line.strip():
-                    raise ArtifactCorruptionError(
-                        f"blank trajectory record at line {line_number} in {self.path}"
-                    )
-                try:
-                    payload = json.loads(line)
-                except json.JSONDecodeError as error:
-                    raise ArtifactCorruptionError(
-                        f"invalid trajectory JSON at line {line_number} in {self.path}: {error}"
-                    ) from error
-                if not isinstance(payload, dict):
-                    raise ArtifactCorruptionError(
-                        f"trajectory line {line_number} is not an object in {self.path}"
-                    )
-                found_hash = str(payload.get("config_hash", ""))
-                if found_hash != self.config_hash:
-                    raise ConfigHashMismatchError(
-                        f"existing config hash {found_hash!r} does not match requested "
-                        f"config hash {self.config_hash!r} at line {line_number}"
-                    )
-                try:
-                    key = record_key(payload)
-                except (KeyError, TypeError, ValueError) as error:
-                    raise ArtifactCorruptionError(
-                        f"invalid trajectory key at line {line_number} in {self.path}: {error}"
-                    ) from error
-                existing = records.get(key)
-                if existing is not None and _canonical_json(existing) != _canonical_json(payload):
-                    raise ArtifactCorruptionError(
-                        f"conflicting duplicate trajectory key {key!r} at line {line_number}"
-                    )
-                records.setdefault(key, payload)
-        return records
+            if self._file_identity is not None or self._offset or self._records:
+                raise ArtifactCorruptionError(
+                    f"trajectory file was truncated or removed: {self.path}"
+                )
+            return
+
+        stat = self.path.stat()
+        identity = (stat.st_dev, stat.st_ino)
+        if self._file_identity is not None and identity != self._file_identity:
+            raise ArtifactCorruptionError(
+                f"trajectory file was replaced while open: {self.path}"
+            )
+        if stat.st_size < self._offset:
+            raise ArtifactCorruptionError(
+                f"trajectory file was truncated from {self._offset} to {stat.st_size} bytes: "
+                f"{self.path}"
+            )
+        self._file_identity = identity
+        if stat.st_size == self._offset:
+            return
+
+        with self.path.open("rb") as handle:
+            handle.seek(self._offset)
+            appended = handle.read(stat.st_size - self._offset)
+        if len(appended) != stat.st_size - self._offset:
+            raise ArtifactCorruptionError(
+                f"trajectory file changed while reading appended bytes: {self.path}"
+            )
+        if not appended.endswith(b"\n"):
+            raise ArtifactCorruptionError(
+                f"trajectory file has a non-newline-terminated tail at byte {stat.st_size}: "
+                f"{self.path}"
+            )
+
+        records = dict(self._records)
+        line_count = self._line_count
+        for raw_line in appended[:-1].split(b"\n"):
+            line_count += 1
+            key, payload = self._parse_line(raw_line, line_count)
+            existing = records.get(key)
+            if existing is not None and _canonical_json(existing) != _canonical_json(payload):
+                raise ArtifactCorruptionError(
+                    f"conflicting duplicate trajectory key {key!r} at line {line_count}"
+                )
+            records.setdefault(key, payload)
+        self._records = records
+        self._line_count = line_count
+        self._offset = stat.st_size
 
     def _refresh(self) -> None:
         with _file_lock(self._lock_path):
-            self._records = self._scan_locked()
+            self._sync_locked()
 
     def append(self, record: TrajectoryRecord | Mapping[str, Any]) -> bool:
-        payload = _normalized_json(record)
-        if not isinstance(payload, dict):
-            raise TypeError("trajectory record must serialize to a JSON object")
-        found_hash = str(payload.get("config_hash", ""))
+        payload = _normalized_json(validate_trajectory_payload(record))
+        found_hash = payload["config_hash"]
         if found_hash != self.config_hash:
             raise ConfigHashMismatchError(
                 f"trajectory config hash {found_hash!r} does not match store config hash "
@@ -224,7 +273,7 @@ class TrajectoryStore:
         serialized = _canonical_json(payload)
 
         with _file_lock(self._lock_path):
-            self._records = self._scan_locked()
+            self._sync_locked()
             existing = self._records.get(key)
             if existing is not None:
                 if _canonical_json(existing) == serialized:
@@ -234,12 +283,22 @@ class TrajectoryStore:
                 )
 
             file_was_missing = not self.path.exists()
-            with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(serialized + "\n")
+            encoded = (serialized + "\n").encode("utf-8")
+            with self.path.open("ab") as handle:
+                if handle.tell() != self._offset:
+                    raise ArtifactCorruptionError(
+                        f"trajectory file changed before append: {self.path}"
+                    )
+                handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
+                new_offset = handle.tell()
             if file_was_missing:
                 _fsync_directory(self.path.parent)
+            stat = self.path.stat()
+            self._file_identity = (stat.st_dev, stat.st_ino)
+            self._offset = new_offset
+            self._line_count += 1
             self._records[key] = payload
             return True
 

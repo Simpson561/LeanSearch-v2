@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,13 +23,15 @@ def _trajectory(
     config_hash: str = "config-a",
     split: str = "valid",
     final_error: str = "",
+    problem_id: str = "duplicate_across_splits",
+    sample_index: int = 3,
 ) -> TrajectoryRecord:
     return TrajectoryRecord(
         stage="valid_20_pass16",
         split=split,
-        problem_id="duplicate_across_splits",
+        problem_id=problem_id,
         system="compiler_plus_graph_query",
-        sample_index=3,
+        sample_index=sample_index,
         config_hash=config_hash,
         seed=903,
         status="complete",
@@ -94,6 +97,91 @@ class AtomicArtifactStoreTests(unittest.TestCase):
 
 
 class TrajectoryStoreTests(unittest.TestCase):
+    def test_append_rejects_malformed_trajectory_mappings_before_writing(self) -> None:
+        valid = _trajectory().to_dict()
+        cases = {
+            "missing success": ({key: value for key, value in valid.items() if key != "success"}, "success.*required"),
+            "string success": ({**valid, "success": "false"}, "success.*bool"),
+            "bool sample index": ({**valid, "sample_index": True}, "sample_index.*int"),
+            "invalid status": ({**valid, "status": "failed"}, "status.*complete.*infrastructure_error"),
+            "retrieved results object": ({**valid, "retrieved_results": {}}, "retrieved_results.*list"),
+            "malformed event": ({**valid, "events": [[]]}, "events.*object"),
+            "token usage list": ({**valid, "token_usage": []}, "token_usage.*dict"),
+        }
+        for case_name, (payload, message) in cases.items():
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "trajectories.jsonl"
+                store = TrajectoryStore(path, config_hash="config-a")
+                with self.assertRaisesRegex(ValueError, message):
+                    store.append(payload)
+                self.assertFalse(path.exists())
+
+    def test_open_rejects_schema_invalid_existing_records_as_corruption(self) -> None:
+        valid = _trajectory().to_dict()
+        cases = {
+            "missing success": ({key: value for key, value in valid.items() if key != "success"}, "success.*required"),
+            "string timed_out": ({**valid, "timed_out": "false"}, "timed_out.*bool"),
+            "bool compiler calls": ({**valid, "compiler_calls": True}, "compiler_calls.*int"),
+            "invalid status": ({**valid, "status": "failed"}, "status.*complete.*infrastructure_error"),
+            "events object": ({**valid, "events": {}}, "events.*list"),
+            "token usage list": ({**valid, "token_usage": []}, "token_usage.*dict"),
+        }
+        for case_name, (payload, message) in cases.items():
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "trajectories.jsonl"
+                path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+                with self.assertRaisesRegex(ArtifactCorruptionError, message):
+                    TrajectoryStore(path, config_hash="config-a")
+
+    def test_sequential_appends_do_not_reparse_old_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectories.jsonl"
+            store = TrajectoryStore(path, config_hash="config-a")
+            with mock.patch(
+                "leansearchv2.minif2f_eval.artifacts.json.loads", wraps=json.loads
+            ) as loads:
+                for sample_index in range(3):
+                    store.append(_trajectory(sample_index=sample_index))
+
+            self.assertEqual(loads.call_count, 3)
+            self.assertEqual(len(store), 3)
+
+    def test_two_store_instances_incrementally_observe_appends_and_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectories.jsonl"
+            first = TrajectoryStore(path, config_hash="config-a")
+            second = TrajectoryStore(path, config_hash="config-a")
+            first_record = _trajectory(sample_index=0)
+            second_record = _trajectory(sample_index=1)
+
+            first.append(first_record)
+            self.assertEqual(second.records, [first_record.to_dict()])
+            second.append(second_record)
+            self.assertEqual(len(first), 2)
+
+            conflict = _trajectory(sample_index=0, final_error="external conflict")
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(conflict.to_dict()) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            with self.assertRaisesRegex(ArtifactCorruptionError, "conflicting duplicate"):
+                len(first)
+
+    def test_incremental_sync_rejects_truncation_and_non_newline_tails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectories.jsonl"
+            store = TrajectoryStore(path, config_hash="config-a")
+            store.append(_trajectory())
+            path.write_bytes(b"")
+            with self.assertRaisesRegex(ArtifactCorruptionError, "truncated"):
+                len(store)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectories.jsonl"
+            path.write_text(json.dumps(_trajectory().to_dict()), encoding="utf-8")
+            with self.assertRaisesRegex(ArtifactCorruptionError, "newline"):
+                TrajectoryStore(path, config_hash="config-a")
+
     def test_identical_retry_is_idempotent_and_split_is_part_of_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trajectories.jsonl"
