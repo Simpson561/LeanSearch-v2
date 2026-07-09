@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 import shutil
 import tempfile
 import threading
@@ -9,6 +11,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from leansearchv2.minif2f_eval.compiler import (
     EXPECTED_LEAN_TOOLCHAIN,
@@ -17,8 +20,9 @@ from leansearchv2.minif2f_eval.compiler import (
     find_forbidden_bypass,
     parse_lean_diagnostics,
     replace_terminal_sorry,
+    validate_lean_interact_runtime,
 )
-from leansearchv2.minif2f_eval.schema import MiniF2FProblem
+from leansearchv2.minif2f_eval.schema import CompilerResult, MiniF2FProblem
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +60,7 @@ class FakeProcess:
         self._stdout = stdout
         self._stderr = stderr
         self.returncode: int | None = returncode
+        self.pid = 42_424
         self.terminated = False
         self.killed = False
 
@@ -78,12 +83,14 @@ class HangingProcess(FakeProcess):
         super().__init__(returncode=0)
         self.returncode = None
         self._killed = asyncio.Event()
+        self.started = asyncio.Event()
         self.communicate_calls = 0
 
     async def communicate(self) -> tuple[bytes, bytes]:
         self.communicate_calls += 1
+        self.started.set()
         await self._killed.wait()
-        return b"", b""
+        return b"partial stdout\n", b"partial stderr\n"
 
     async def wait(self) -> int:
         await self._killed.wait()
@@ -156,6 +163,38 @@ class SafeSourceTests(unittest.TestCase):
         self.assertIsNone(find_forbidden_bypass("by exact sorryful"))
         self.assertIsNone(find_forbidden_bypass("by exact admissible"))
 
+    def test_raw_strings_are_parsed_with_matching_hash_delimiters(self) -> None:
+        self.assertIsNone(
+            find_forbidden_bypass(
+                'by\n  have text := r#"an embedded " sorry admit axiom unsafe"#\n  trivial'
+            )
+        )
+        self.assertIsNone(
+            find_forbidden_bypass(
+                'by\n  have text := r###"#eval theorem "## sorry"###\n  trivial'
+            )
+        )
+        self.assertEqual(
+            find_forbidden_bypass('by\n  have text := r#"unterminated\n  trivial'),
+            "unterminated_raw_string",
+        )
+
+    def test_interpolation_and_command_injection_are_rejected_conservatively(self) -> None:
+        cases = {
+            'by\n  have text := s!"{(sorry : Nat)}"\n  trivial': "interpolated_string",
+            "by trivial\n#eval IO.println \"escaped\"": "command:#",
+            "by trivial\ntheorem injected : True := by trivial": "command:theorem",
+            "by trivial\nrun_cmd IO.println \"escaped\"": "command:run_cmd",
+            "by\n  /- unterminated": "unterminated_comment",
+            'by\n  have text := "unterminated': "unterminated_string",
+        }
+        for candidate, expected in cases.items():
+            with self.subTest(candidate=candidate):
+                self.assertEqual(find_forbidden_bypass(candidate), expected)
+
+        self.assertIsNone(find_forbidden_bypass('by\n  exact "#eval theorem sorry"\n'))
+        self.assertIsNone(find_forbidden_bypass("by\n  run_tac pure ()\n  trivial"))
+
 
 class DiagnosticTests(unittest.TestCase):
     def test_standard_lean_locations_are_path_independent_and_continuations_survive(self) -> None:
@@ -177,6 +216,96 @@ class DiagnosticTests(unittest.TestCase):
             parse_lean_diagnostics("", "fatal: worker exited unexpectedly\r\n"),
             "fatal: worker exited unexpectedly",
         )
+
+
+class CompilerResultClassificationTests(unittest.TestCase):
+    def _result(self, **overrides: Any) -> CompilerResult:
+        values: dict[str, Any] = {
+            "success": True,
+            "complete": True,
+            "has_sorry": False,
+            "timed_out": False,
+            "rejected": False,
+            "error": "",
+            "stdout": "",
+            "stderr": "",
+            "exit_code": 0,
+            "elapsed_s": 0.1,
+            "source_hash": "abc",
+            "failure_kind": "none",
+        }
+        values.update(overrides)
+        return CompilerResult(**values)
+
+    def test_failure_kind_is_serialized_and_semantically_validated(self) -> None:
+        self.assertEqual(self._result().to_dict()["failure_kind"], "none")
+        rejected = self._result(
+            success=False,
+            complete=False,
+            rejected=True,
+            exit_code=None,
+            error="rejected",
+            failure_kind="rejected",
+        )
+        self.assertEqual(CompilerResult.from_dict(rejected.to_dict()), rejected)
+
+        invalid_cases = (
+            {"failure_kind": "unknown"},
+            {"success": False, "failure_kind": "none"},
+            {"failure_kind": "proof"},
+            {
+                "success": False,
+                "complete": False,
+                "timed_out": True,
+                "error": "timeout",
+                "failure_kind": "infrastructure",
+            },
+            {
+                "success": False,
+                "complete": False,
+                "rejected": True,
+                "error": "rejected",
+                "failure_kind": "proof",
+            },
+        )
+        for overrides in invalid_cases:
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(ValueError, "failure_kind|timed_out|rejected"):
+                    self._result(**overrides)
+
+    def test_backend_results_classify_proof_rejection_timeout_config_and_infrastructure(self) -> None:
+        # Individual backend tests below exercise these paths; this assertion
+        # freezes the vocabulary consumed by the future retry runner.
+        expected = {
+            "none",
+            "proof",
+            "rejected",
+            "timeout",
+            "configuration",
+            "infrastructure",
+        }
+        from leansearchv2.minif2f_eval.schema import COMPILER_FAILURE_KINDS
+
+        self.assertEqual(COMPILER_FAILURE_KINDS, expected)
+
+
+class LeanInteractRuntimeTests(unittest.TestCase):
+    def test_installed_runtime_meets_the_declared_api_floor(self) -> None:
+        self.assertEqual(validate_lean_interact_runtime(), "0.11.4")
+
+    def test_outdated_runtime_is_a_configuration_error_before_server_setup(self) -> None:
+        with patch(
+            "leansearchv2.minif2f_eval.compiler.importlib_metadata.version",
+            return_value="0.11.3",
+        ):
+            with self.assertRaisesRegex(RuntimeError, "0.11.4.*0.11.3"):
+                validate_lean_interact_runtime()
+
+    def test_dependency_files_declare_the_validated_minimum(self) -> None:
+        pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        requirements = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn('"lean-interact>=0.11.4"', pyproject)
+        self.assertIn("lean-interact>=0.11.4", requirements)
 
 
 class SubprocessCompilerTests(unittest.IsolatedAsyncioTestCase):
@@ -206,7 +335,9 @@ class SubprocessCompilerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured["source"], "import Mathlib\n\ntheorem demo : True := by\n  trivial")
             self.assertEqual(captured["args"][:3], ("configured-lake", "env", "lean"))
             self.assertEqual(captured["kwargs"]["cwd"], str(project.resolve()))
+            self.assertTrue(captured["kwargs"]["start_new_session"])
             self.assertFalse(captured["source_path"].exists())
+            self.assertFalse(captured["source_path"].parent.exists())
             self.assertTrue(result.success)
             self.assertTrue(result.complete)
             self.assertFalse(result.has_sorry)
@@ -230,7 +361,13 @@ class SubprocessCompilerTests(unittest.IsolatedAsyncioTestCase):
                 return FakeProcess()
 
             compiler = SubprocessLeanCompiler(project, process_factory=process_factory)
-            for proof, token in (("by sorry", "sorry"), ("by admit", "admit"), ("exact trivial", None)):
+            for proof, token in (
+                ("by sorry", "sorry"),
+                ("by admit", "admit"),
+                ("exact trivial", None),
+                ("by trivial\n#eval IO.println \"escaped\"", "command:#"),
+                ('by\n  have x := s!"{(sorry : Nat)}"\n  trivial', "interpolated_string"),
+            ):
                 with self.subTest(proof=proof):
                     result = await compiler.compile(_problem(), proof, timeout_s=1.0)
                     self.assertFalse(result.success)
@@ -282,17 +419,73 @@ class SubprocessCompilerTests(unittest.IsolatedAsyncioTestCase):
                 process_factory=process_factory,
                 terminate_grace_s=0.01,
             )
-            result = await compiler.compile(_problem(), "by trivial", timeout_s=0.01)
+            def kill_group(process_group: int, sig: int) -> None:
+                self.assertEqual(process_group, process.pid)
+                if sig == signal.SIGKILL:
+                    process.killed = True
+                    process.returncode = -signal.SIGKILL
+                    process._killed.set()
 
-        self.assertTrue(process.terminated)
+            with patch(
+                "leansearchv2.minif2f_eval.compiler.os.killpg",
+                side_effect=kill_group,
+            ) as killpg:
+                result = await compiler.compile(_problem(), "by trivial", timeout_s=0.01)
+
+        self.assertEqual(
+            [call.args[1] for call in killpg.call_args_list],
+            [signal.SIGTERM, signal.SIGKILL],
+        )
         self.assertTrue(process.killed)
-        self.assertGreaterEqual(process.communicate_calls, 2)
+        self.assertEqual(process.communicate_calls, 1)
         self.assertFalse(result.success)
         self.assertFalse(result.complete)
         self.assertTrue(result.timed_out)
         self.assertFalse(result.rejected)
         self.assertEqual(result.exit_code, -9)
         self.assertIn("timed out", result.error)
+        self.assertEqual(result.stdout, "partial stdout\n")
+        self.assertEqual(result.stderr, "partial stderr\n")
+        self.assertEqual(result.failure_kind, "timeout")
+
+    async def test_external_cancellation_cleans_the_entire_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = _project(Path(tmp) / "Mathlib4")
+            process = HangingProcess()
+
+            async def process_factory(*args: str, **kwargs: Any) -> HangingProcess:
+                return process
+
+            compiler = SubprocessLeanCompiler(
+                project,
+                process_factory=process_factory,
+                terminate_grace_s=0.01,
+            )
+
+            def kill_group(process_group: int, sig: int) -> None:
+                self.assertEqual(process_group, process.pid)
+                if sig == signal.SIGKILL:
+                    process.killed = True
+                    process.returncode = -signal.SIGKILL
+                    process._killed.set()
+
+            with patch(
+                "leansearchv2.minif2f_eval.compiler.os.killpg",
+                side_effect=kill_group,
+            ) as killpg:
+                task = asyncio.create_task(
+                    compiler.compile(_problem(), "by trivial", timeout_s=30.0)
+                )
+                await process.started.wait()
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        self.assertEqual(
+            [call.args[1] for call in killpg.call_args_list],
+            [signal.SIGTERM, signal.SIGKILL],
+        )
+        self.assertTrue(process.killed)
 
 
 class FakeLeanServer:
@@ -333,6 +526,22 @@ def _response(*, messages: list[Any] | None = None, sorries: list[Any] | None = 
         **payload,
         model_dump=lambda: payload,
     )
+
+
+class AsyncGateServer:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.kill_calls = 0
+
+    async def async_run(self, command: Any, *, timeout: float) -> Any:
+        self.started.set()
+        await self.release.wait()
+        return _response()
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        self.release.set()
 
 
 class LeanInteractCompilerTests(unittest.IsolatedAsyncioTestCase):
@@ -414,6 +623,113 @@ class LeanInteractCompilerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(timed_out.timed_out)
         self.assertIn("timed out", timed_out.error)
         self.assertEqual(server.kill_calls, 1)
+
+    async def test_known_lean_error_and_malformed_responses_fail_closed(self) -> None:
+        server = FakeLeanServer(
+            [
+                {"message": "known Lean parser error"},
+                None,
+                {},
+                {"messages": "not-a-list", "sorries": [], "env": 1},
+                SimpleNamespace(unrelated=True),
+                {"message": "ambiguous", "messages": [], "sorries": [], "env": 1},
+                {"messages": [], "sorries": ["not-a-sorry"], "env": 1},
+            ]
+        )
+        compiler = LeanInteractCompiler(
+            project_dir="unused-with-fake",
+            server_factory=lambda: server,
+            command_factory=lambda source: source,
+        )
+
+        known = await compiler.compile(_problem(), "by trivial", timeout_s=1.0)
+        self.assertEqual(known.failure_kind, "proof")
+        self.assertIn("known Lean parser error", known.error)
+
+        for _ in range(6):
+            malformed = await compiler.compile(_problem(), "by trivial", timeout_s=1.0)
+            self.assertFalse(malformed.success)
+            self.assertFalse(malformed.complete)
+            self.assertEqual(malformed.failure_kind, "infrastructure")
+            self.assertIn("malformed LeanInteract response", malformed.error)
+
+    async def test_total_deadline_includes_waiting_for_the_compile_lock(self) -> None:
+        server = AsyncGateServer()
+        compiler = LeanInteractCompiler(
+            project_dir="unused-with-fake",
+            server_factory=lambda: server,
+            command_factory=lambda source: source,
+        )
+        first = asyncio.create_task(
+            compiler.compile(_problem(), "by trivial", timeout_s=1.0)
+        )
+        await server.started.wait()
+        started = time.perf_counter()
+        second = await compiler.compile(_problem(), "by trivial", timeout_s=0.02)
+        elapsed = time.perf_counter() - started
+        server.release.set()
+        await first
+
+        self.assertTrue(second.timed_out)
+        self.assertEqual(second.failure_kind, "timeout")
+        self.assertLess(elapsed, 0.15)
+
+    async def test_timed_out_lazy_creation_is_eventually_killed_and_close_reclaims_it(self) -> None:
+        creation_started = asyncio.Event()
+        release_creation = asyncio.Event()
+        late_server = FakeLeanServer([_response()])
+
+        async def server_factory() -> FakeLeanServer:
+            creation_started.set()
+            await release_creation.wait()
+            return late_server
+
+        compiler = LeanInteractCompiler(
+            project_dir="unused-with-fake",
+            server_factory=server_factory,
+            command_factory=lambda source: source,
+        )
+        compile_task = asyncio.create_task(
+            compiler.compile(_problem(), "by trivial", timeout_s=0.02)
+        )
+        await creation_started.wait()
+        await asyncio.sleep(0.05)
+        try:
+            self.assertTrue(compile_task.done(), "server creation exceeded the compile deadline")
+        finally:
+            release_creation.set()
+        result = await compile_task
+        self.assertTrue(result.timed_out)
+
+        close_task = asyncio.create_task(compiler.close())
+        await close_task
+        self.assertEqual(late_server.kill_calls, 1)
+
+    async def test_cancellation_during_lazy_creation_cannot_orphan_server(self) -> None:
+        creation_started = asyncio.Event()
+        release_creation = asyncio.Event()
+        late_server = FakeLeanServer([_response()])
+
+        async def server_factory() -> FakeLeanServer:
+            creation_started.set()
+            await release_creation.wait()
+            return late_server
+
+        compiler = LeanInteractCompiler(
+            project_dir="unused-with-fake",
+            server_factory=server_factory,
+            command_factory=lambda source: source,
+        )
+        task = asyncio.create_task(
+            compiler.compile(_problem(), "by trivial", timeout_s=10.0)
+        )
+        await creation_started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        release_creation.set()
+        await compiler.close()
+        self.assertEqual(late_server.kill_calls, 1)
 
     async def test_missing_or_incompatible_repl_fails_without_download_or_build(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

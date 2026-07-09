@@ -4,17 +4,30 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.metadata as importlib_metadata
 import inspect
 import json
 import math
 import os
 import re
+import signal
+import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from .sandbox import (
+    SANDBOX_CONFIGURATION_PREFIX,
+    SANDBOX_INFRASTRUCTURE_PREFIX,
+    SandboxConfigurationError,
+    build_sandbox_policy,
+    resolve_installed_toolchain,
+    sandbox_command,
+    write_sandbox_policy,
+    write_sandboxed_lake_shim,
+)
 from .schema import CompilerResult, MiniF2FProblem
 
 
@@ -23,8 +36,38 @@ EXPECTED_LEAN_TOOLCHAIN = f"leanprover/lean4:{EXPECTED_LEAN_VERSION}"
 EXPECTED_REPL_REV = "v1.3.17"
 EXPECTED_REPL_TAG = f"{EXPECTED_REPL_REV}_lean-toolchain-{EXPECTED_LEAN_VERSION}"
 EXPECTED_REPL_COMMIT = "cf7282896e683d50a9a446ec3854265e2e886894"
+MINIMUM_LEAN_INTERACT_VERSION = (0, 11, 4)
+PERSISTENT_WORKER_CPU_LIMIT_S = 24 * 60 * 60
 
 _FORBIDDEN_BYPASSES = frozenset({"sorry", "admit", "axiom", "unsafe"})
+_UNSUPPORTED_COMMAND_TOKENS = frozenset(
+    {
+        "abbrev",
+        "attribute",
+        "builtin_initialize",
+        "class",
+        "def",
+        "elab",
+        "end",
+        "example",
+        "export",
+        "import",
+        "inductive",
+        "initialize",
+        "instance",
+        "lemma",
+        "macro",
+        "namespace",
+        "opaque",
+        "open",
+        "run_cmd",
+        "section",
+        "set_option",
+        "structure",
+        "syntax",
+        "theorem",
+    }
+)
 _TERMINAL_SORRY_RE = re.compile(r":= sorry(?P<trailing>[ \t\r\n]*)\Z")
 _DIAGNOSTIC_RE = re.compile(
     r"^.*?:(?P<line>\d+):(?P<column>\d+):\s*"
@@ -34,6 +77,95 @@ _DIAGNOSTIC_RE = re.compile(
 
 class LeanCompilerConfigurationError(RuntimeError):
     """Raised internally for deterministic, non-mathematical setup failures."""
+
+
+class LeanResponseProtocolError(RuntimeError):
+    """Raised when lean-interact returns an unknown response shape."""
+
+
+def _numeric_version_prefix(version: str) -> tuple[int, ...]:
+    match = re.match(r"^(\d+(?:\.\d+)*)", version)
+    if match is None:
+        return ()
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def validate_lean_interact_runtime() -> str:
+    """Validate the pinned lean-interact API without constructing a project."""
+
+    try:
+        version = importlib_metadata.version("lean-interact")
+    except importlib_metadata.PackageNotFoundError as exc:
+        raise LeanCompilerConfigurationError(
+            "LeanInteractCompiler configuration error: lean-interact>=0.11.4 is not installed"
+        ) from exc
+    if _numeric_version_prefix(version) < MINIMUM_LEAN_INTERACT_VERSION:
+        raise LeanCompilerConfigurationError(
+            "LeanInteractCompiler configuration error: lean-interact>=0.11.4 is required; "
+            f"found {version}"
+        )
+    try:
+        import lean_interact
+    except ImportError as exc:
+        raise LeanCompilerConfigurationError(
+            "LeanInteractCompiler configuration error: lean-interact could not be imported"
+        ) from exc
+
+    required_exports = ("LeanREPLConfig", "LeanServer", "LocalProject", "Command")
+    missing = [name for name in required_exports if not hasattr(lean_interact, name)]
+    config_parameters = inspect.signature(lean_interact.LeanREPLConfig).parameters
+    project_parameters = inspect.signature(lean_interact.LocalProject).parameters
+    if missing or not {"local_repl_path", "build_repl"}.issubset(config_parameters):
+        details = ", ".join(missing) if missing else "LeanREPLConfig parameters"
+        raise LeanCompilerConfigurationError(
+            f"LeanInteractCompiler configuration error: incompatible lean-interact API: {details}"
+        )
+    if "auto_build" not in project_parameters:
+        raise LeanCompilerConfigurationError(
+            "LeanInteractCompiler configuration error: incompatible LocalProject API"
+        )
+    for method in ("run", "async_run", "kill"):
+        if not callable(getattr(lean_interact.LeanServer, method, None)):
+            raise LeanCompilerConfigurationError(
+                f"LeanInteractCompiler configuration error: LeanServer.{method} is unavailable"
+            )
+    return version
+
+
+def _start_sandboxed_lean_server(
+    server_type: type[Any],
+    config: Any,
+    repl_binary: Path,
+) -> Any:
+    """Start LeanServer without lean-interact's Linux ``preexec_fn`` hook.
+
+    Resource limits are applied by the trusted child wrapper immediately
+    before ``execve``. Keeping ``preexec_fn`` out of a multi-threaded Python
+    process avoids the deadlock-prone fork-between-threads window.
+    """
+
+    class SandboxedLeanServer(server_type):
+        def start(self) -> None:
+            self._proc = subprocess.Popen(
+                [str(self.config.lake_path), "env", str(repl_binary)],
+                cwd=self.config.working_dir,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+                preexec_fn=None,
+            )
+            if not self.is_alive():
+                stdout, stderr = self.get_stdout_stderr()
+                raise ChildProcessError(
+                    "The sandboxed Lean server could not be started:\n"
+                    f"stdout: {stdout}\nstderr: {stderr}"
+                )
+
+    return SandboxedLeanServer(config)
 
 
 def replace_terminal_sorry(statement: str, proof: str) -> str:
@@ -74,7 +206,6 @@ def find_forbidden_bypass(text: str) -> str | None:
     index = 0
     block_depth = 0
     in_line_comment = False
-    in_string = False
     while index < len(text):
         if in_line_comment:
             if text[index] in "\r\n":
@@ -93,16 +224,6 @@ def find_forbidden_bypass(text: str) -> str | None:
                 index += 1
             continue
 
-        if in_string:
-            if text[index] == "\\":
-                index += 2
-            elif text[index] == '"':
-                in_string = False
-                index += 1
-            else:
-                index += 1
-            continue
-
         if text.startswith("--", index):
             in_line_comment = True
             index += 2
@@ -111,10 +232,36 @@ def find_forbidden_bypass(text: str) -> str | None:
             block_depth = 1
             index += 2
             continue
+        if text.startswith('s!"', index):
+            return "interpolated_string"
+        if text[index] == "r":
+            delimiter_end = index + 1
+            while delimiter_end < len(text) and text[delimiter_end] == "#":
+                delimiter_end += 1
+            if delimiter_end < len(text) and text[delimiter_end] == '"':
+                hashes = text[index + 1 : delimiter_end]
+                closing = '"' + hashes
+                content_start = delimiter_end + 1
+                closing_index = text.find(closing, content_start)
+                if closing_index < 0:
+                    return "unterminated_raw_string"
+                index = closing_index + len(closing)
+                continue
         if text[index] == '"':
-            in_string = True
             index += 1
+            while index < len(text):
+                if text[index] == "\\":
+                    index += 2
+                elif text[index] == '"':
+                    index += 1
+                    break
+                else:
+                    index += 1
+            else:
+                return "unterminated_string"
             continue
+        if text[index] == "#":
+            return "command:#"
         if _is_identifier_start(text[index]):
             end = index + 1
             while end < len(text) and _is_identifier_continue(text[end]):
@@ -122,9 +269,13 @@ def find_forbidden_bypass(text: str) -> str | None:
             token = text[index:end]
             if token in _FORBIDDEN_BYPASSES:
                 return token
+            if token in _UNSUPPORTED_COMMAND_TOKENS:
+                return f"command:{token}"
             index = end
             continue
         index += 1
+    if block_depth:
+        return "unterminated_comment"
     return None
 
 
@@ -181,6 +332,7 @@ def _rejected_result(started_at: float, message: str, token: str | None = None) 
         exit_code=None,
         elapsed_s=_elapsed(started_at),
         source_hash=None,
+        failure_kind="rejected",
     )
 
 
@@ -193,6 +345,7 @@ def _failure_result(
     stderr: str = "",
     exit_code: int | None = None,
     timed_out: bool = False,
+    failure_kind: str,
 ) -> CompilerResult:
     return CompilerResult(
         success=False,
@@ -206,6 +359,7 @@ def _failure_result(
         exit_code=exit_code,
         elapsed_s=_elapsed(started_at),
         source_hash=source_hash,
+        failure_kind=failure_kind,
     )
 
 
@@ -281,6 +435,49 @@ def _contains_sorry_diagnostic(stdout: str, stderr: str) -> bool:
     return "declaration uses 'sorry'" in combined or "declaration uses `sorry`" in combined
 
 
+async def _bounded_communication_result(
+    communication: "asyncio.Task[tuple[Any, Any]]",
+    timeout_s: float,
+) -> tuple[Any, Any] | None:
+    try:
+        return await asyncio.wait_for(asyncio.shield(communication), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        return None
+
+
+def _signal_process_group(process: Any, sig: int) -> None:
+    pid = getattr(process, "pid", None)
+    if type(pid) is not int or pid <= 0:
+        raise RuntimeError("sandbox process has no valid process-group leader pid")
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+async def terminate_process_group(
+    process: Any,
+    communication: "asyncio.Task[tuple[Any, Any]]",
+    *,
+    grace_s: float,
+) -> tuple[Any, Any]:
+    """TERM then KILL one new-session process group and bound pipe draining."""
+
+    if getattr(process, "returncode", None) is None:
+        _signal_process_group(process, signal.SIGTERM)
+    result = await _bounded_communication_result(communication, grace_s)
+    if result is not None:
+        return result
+    if getattr(process, "returncode", None) is None:
+        _signal_process_group(process, signal.SIGKILL)
+    result = await _bounded_communication_result(communication, max(grace_s, 1.0))
+    if result is not None:
+        return result
+    communication.cancel()
+    await asyncio.gather(communication, return_exceptions=True)
+    return b"", b""
+
+
 class SubprocessLeanCompiler:
     """Compile each proof with ``lake env lean`` in the pinned Mathlib project."""
 
@@ -291,50 +488,26 @@ class SubprocessLeanCompiler:
         lake_path: str | Path = "lake",
         process_factory: Callable[..., Any] | None = None,
         terminate_grace_s: float = 1.0,
+        memory_hard_limit_mb: int | None = None,
     ) -> None:
         self.project_dir = Path(project_dir).resolve()
         self.lake_path = str(lake_path)
-        self._process_factory = process_factory or asyncio.create_subprocess_exec
+        self._process_factory = process_factory
         self.terminate_grace_s = terminate_grace_s
+        self.memory_hard_limit_mb = memory_hard_limit_mb
 
-    async def _start_process(self, source_path: Path) -> Any:
-        process = self._process_factory(
-            self.lake_path,
-            "env",
-            "lean",
-            str(source_path),
+    async def _start_process(self, command: list[str]) -> Any:
+        factory = self._process_factory or asyncio.create_subprocess_exec
+        process = factory(
+            *command,
             cwd=str(self.project_dir),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
         )
         if inspect.isawaitable(process):
             return await process
         return process
-
-    async def _stop_timed_out_process(self, process: Any) -> None:
-        try:
-            process.terminate()
-        except (ProcessLookupError, AttributeError):
-            pass
-        try:
-            await asyncio.wait_for(
-                process.communicate(),
-                timeout=self.terminate_grace_s,
-            )
-            return
-        except (asyncio.TimeoutError, ProcessLookupError):
-            pass
-        try:
-            process.kill()
-        except (ProcessLookupError, AttributeError):
-            pass
-        try:
-            await process.communicate()
-        except (ProcessLookupError, AttributeError):
-            try:
-                await process.wait()
-            except (ProcessLookupError, AttributeError):
-                pass
 
     async def compile(
         self,
@@ -356,78 +529,192 @@ class SubprocessLeanCompiler:
                 started_at,
                 error=str(exc),
                 source_hash=source_digest,
+                failure_kind="configuration",
             )
 
-        source_path: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                suffix=".lean",
-                prefix="leansearchv2-minif2f-",
-                delete=False,
-            ) as handle:
-                handle.write(source)
-                source_path = Path(handle.name)
-            process = await self._start_process(source_path)
-            try:
-                stdout_value, stderr_value = await asyncio.wait_for(
-                    process.communicate(),
-                    timeout=float(timeout_s),
-                )
-            except asyncio.TimeoutError:
-                await self._stop_timed_out_process(process)
-                return _failure_result(
-                    started_at,
-                    error=f"Lean compilation timed out after {float(timeout_s):g}s",
+            with tempfile.TemporaryDirectory(prefix="leansearchv2-minif2f-") as scratch_name:
+                scratch = Path(scratch_name).resolve()
+                source_path = scratch / "Main.lean"
+                source_path.write_text(source, encoding="utf-8")
+                if self._process_factory is not None:
+                    command = [
+                        self.lake_path,
+                        "env",
+                        "lean",
+                        str(source_path),
+                    ]
+                else:
+                    toolchain = resolve_installed_toolchain(
+                        self.project_dir,
+                        self.lake_path,
+                    )
+                    policy = build_sandbox_policy(
+                        scratch_dir=scratch,
+                        project_dir=self.project_dir,
+                        toolchain=toolchain,
+                        timeout_s=float(timeout_s),
+                        memory_limit_mb=self.memory_hard_limit_mb,
+                    )
+                    policy_path = scratch / "sandbox-policy.json"
+                    write_sandbox_policy(policy_path, policy)
+                    command = sandbox_command(
+                        policy_path,
+                        toolchain.lake,
+                        ["env", "lean", str(source_path)],
+                    )
+                process = await self._start_process(command)
+                communication = asyncio.create_task(process.communicate())
+                try:
+                    done, _ = await asyncio.wait(
+                        {communication},
+                        timeout=float(timeout_s),
+                    )
+                except asyncio.CancelledError:
+                    cleanup = asyncio.create_task(
+                        terminate_process_group(
+                            process,
+                            communication,
+                            grace_s=self.terminate_grace_s,
+                        )
+                    )
+                    await asyncio.shield(cleanup)
+                    raise
+                if not done:
+                    cleanup = asyncio.create_task(
+                        terminate_process_group(
+                            process,
+                            communication,
+                            grace_s=self.terminate_grace_s,
+                        )
+                    )
+                    stdout_value, stderr_value = await asyncio.shield(cleanup)
+                    return _failure_result(
+                        started_at,
+                        error=f"Lean compilation timed out after {float(timeout_s):g}s",
+                        source_hash=source_digest,
+                        stdout=_decode_output(stdout_value),
+                        stderr=_decode_output(stderr_value),
+                        exit_code=getattr(process, "returncode", None),
+                        timed_out=True,
+                        failure_kind="timeout",
+                    )
+                stdout_value, stderr_value = communication.result()
+                stdout = _decode_output(stdout_value)
+                stderr = _decode_output(stderr_value)
+                returncode = getattr(process, "returncode", None)
+                diagnostics = parse_lean_diagnostics(stdout, stderr)
+                has_sorry = _contains_sorry_diagnostic(stdout, stderr)
+                complete = returncode == 0 and not _contains_error_diagnostic(stdout, stderr)
+                success = complete and not has_sorry
+                if success:
+                    error = ""
+                    failure_kind = "none"
+                elif SANDBOX_CONFIGURATION_PREFIX in stderr:
+                    error = diagnostics or stderr.strip()
+                    failure_kind = "configuration"
+                elif SANDBOX_INFRASTRUCTURE_PREFIX in stderr:
+                    error = diagnostics or stderr.strip()
+                    failure_kind = "infrastructure"
+                elif has_sorry and complete:
+                    error = diagnostics or "Lean reported an incomplete proof containing sorry"
+                    failure_kind = "proof"
+                elif diagnostics:
+                    error = diagnostics
+                    failure_kind = "proof"
+                else:
+                    error = f"Lean exited with code {returncode} without diagnostics"
+                    failure_kind = "proof"
+                return CompilerResult(
+                    success=success,
+                    complete=complete,
+                    has_sorry=has_sorry,
+                    timed_out=False,
+                    rejected=False,
+                    error=error,
+                    stdout=stdout,
+                    stderr=stderr,
+                    exit_code=returncode,
+                    elapsed_s=_elapsed(started_at),
                     source_hash=source_digest,
-                    exit_code=getattr(process, "returncode", None),
-                    timed_out=True,
+                    failure_kind=failure_kind,
                 )
-
-            stdout = _decode_output(stdout_value)
-            stderr = _decode_output(stderr_value)
-            returncode = getattr(process, "returncode", None)
-            diagnostics = parse_lean_diagnostics(stdout, stderr)
-            has_sorry = _contains_sorry_diagnostic(stdout, stderr)
-            complete = returncode == 0 and not _contains_error_diagnostic(stdout, stderr)
-            success = complete and not has_sorry
-            if success:
-                error = ""
-            elif has_sorry and complete:
-                error = diagnostics or "Lean reported an incomplete proof containing sorry"
-            elif diagnostics:
-                error = diagnostics
-            else:
-                error = f"Lean exited with code {returncode} without diagnostics"
-            return CompilerResult(
-                success=success,
-                complete=complete,
-                has_sorry=has_sorry,
-                timed_out=False,
-                rejected=False,
-                error=error,
-                stdout=stdout,
-                stderr=stderr,
-                exit_code=returncode,
-                elapsed_s=_elapsed(started_at),
+        except SandboxConfigurationError as exc:
+            return _failure_result(
+                started_at,
+                error=f"SubprocessLeanCompiler configuration error: {exc}",
                 source_hash=source_digest,
+                failure_kind="configuration",
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             return _failure_result(
                 started_at,
                 error=f"Lean compiler infrastructure error: {type(exc).__name__}: {exc}",
                 source_hash=source_digest,
+                failure_kind="infrastructure",
             )
-        finally:
-            if source_path is not None:
-                source_path.unlink(missing_ok=True)
 
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
     if isinstance(value, Mapping):
         return value.get(name, default)
     return getattr(value, name, default)
+
+
+def _has_field(value: Any, name: str) -> bool:
+    if isinstance(value, Mapping):
+        return name in value
+    return hasattr(value, name)
+
+
+def _malformed_response(message: str) -> LeanResponseProtocolError:
+    return LeanResponseProtocolError(f"malformed LeanInteract response: {message}")
+
+
+def _validated_response_messages(response: Any) -> tuple[list[Any], list[Any], str]:
+    """Validate known lean-interact response variants before interpreting them."""
+
+    has_command_fields = all(
+        _has_field(response, name) for name in ("messages", "sorries", "env")
+    )
+    has_error_message = _has_field(response, "message")
+    if has_error_message and has_command_fields:
+        raise _malformed_response("response matches multiple variants")
+    if has_error_message and not has_command_fields:
+        message = _field(response, "message")
+        if type(message) is not str or not message.strip():
+            raise _malformed_response("LeanError.message must be a non-empty string")
+        return [], [], message.strip()
+    if not has_command_fields:
+        raise _malformed_response("unknown response variant")
+
+    messages = _field(response, "messages")
+    sorries = _field(response, "sorries")
+    environment = _field(response, "env")
+    if type(messages) is not list:
+        raise _malformed_response("CommandResponse.messages must be a list")
+    if type(sorries) is not list:
+        raise _malformed_response("CommandResponse.sorries must be a list")
+    if type(environment) is not int:
+        raise _malformed_response("CommandResponse.env must be an integer")
+    for message in messages:
+        if not all(_has_field(message, name) for name in ("severity", "data")):
+            raise _malformed_response("message entry is missing severity or data")
+        severity = _field(message, "severity")
+        data = _field(message, "data")
+        if severity not in {"error", "warning", "info", "trace"}:
+            raise _malformed_response("message severity is unknown")
+        if type(data) is not str:
+            raise _malformed_response("message data must be a string")
+    for sorry in sorries:
+        if not _has_field(sorry, "goal") or type(_field(sorry, "goal")) is not str:
+            raise _malformed_response("sorry entry must contain a string goal")
+        proof_state = _field(sorry, "proof_state", None)
+        if proof_state is not None and type(proof_state) is not int:
+            raise _malformed_response("sorry proof_state must be an integer or null")
+    return messages, sorries, ""
 
 
 def _message_position(message: Any) -> tuple[int | None, int | None]:
@@ -493,6 +780,11 @@ class LeanInteractCompiler:
         self._server_factory = server_factory
         self._command_factory = command_factory
         self._server: Any = None
+        self._sandbox_tempdir: Any = None
+        self._creation_task: asyncio.Task[tuple[Any, Any]] | None = None
+        self._creation_reapers: dict[
+            asyncio.Task[tuple[Any, Any]], asyncio.Task[None]
+        ] = {}
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -564,9 +856,10 @@ class LeanInteractCompiler:
             "automatic REPL downloads are disabled"
         )
 
-    def _create_real_server(self) -> Any:
+    def _create_real_server(self) -> tuple[Any, Any]:
         _validate_project(self.project_dir, "LeanInteractCompiler")
         repl_path = self._resolve_repl_path()
+        validate_lean_interact_runtime()
         try:
             from lean_interact import LeanREPLConfig, LeanServer, LocalProject
         except ImportError as exc:  # pragma: no cover - dependency dependent
@@ -574,47 +867,171 @@ class LeanInteractCompiler:
                 "lean-interact is not installed; install the project `lean` extra"
             ) from exc
 
-        project = LocalProject(
-            directory=str(self.project_dir),
-            lake_path=self.lake_path,
-            auto_build=False,
+        try:
+            toolchain = resolve_installed_toolchain(self.project_dir, self.lake_path)
+        except SandboxConfigurationError as exc:
+            raise self._configuration_error(str(exc)) from exc
+
+        scratch_owner = tempfile.TemporaryDirectory(
+            prefix="leansearchv2-minif2f-repl-"
         )
-        kwargs: dict[str, Any] = {
-            "project": project,
-            "local_repl_path": str(repl_path),
-            "repl_rev": self.repl_rev,
-            "build_repl": False,
-            "lake_path": self.lake_path,
-        }
-        if self.memory_hard_limit_mb is not None:
-            kwargs["memory_hard_limit_mb"] = self.memory_hard_limit_mb
-        config = LeanREPLConfig(**kwargs)
-        return LeanServer(config)
+        scratch = Path(scratch_owner.name).resolve()
+        try:
+            # The REPL is persistent, so use a finite process-lifetime ceiling
+            # rather than a per-command CPU limit. Each command is separately
+            # bounded by compile().
+            policy = build_sandbox_policy(
+                scratch_dir=scratch,
+                project_dir=self.project_dir,
+                toolchain=toolchain,
+                timeout_s=PERSISTENT_WORKER_CPU_LIMIT_S,
+                memory_limit_mb=self.memory_hard_limit_mb,
+                extra_read_execute_paths=[repl_path],
+            )
+            policy_path = scratch / "sandbox-policy.json"
+            write_sandbox_policy(policy_path, policy)
+            shim_path = scratch / "lake-sandbox"
+            write_sandboxed_lake_shim(
+                shim_path,
+                policy_path=policy_path,
+                lake_path=toolchain.lake,
+            )
+            project = LocalProject(
+                directory=str(self.project_dir),
+                lake_path=str(shim_path),
+                auto_build=False,
+            )
+            kwargs: dict[str, Any] = {
+                "project": project,
+                "local_repl_path": str(repl_path),
+                "repl_rev": self.repl_rev,
+                "build_repl": False,
+                "lake_path": str(shim_path),
+            }
+            if self.memory_hard_limit_mb is not None:
+                kwargs["memory_hard_limit_mb"] = self.memory_hard_limit_mb
+            config = LeanREPLConfig(**kwargs)
+            repl_binary = repl_path / ".lake" / "build" / "bin" / "repl"
+            return (
+                _start_sandboxed_lean_server(LeanServer, config, repl_binary),
+                scratch_owner,
+            )
+        except SandboxConfigurationError as exc:
+            scratch_owner.cleanup()
+            raise self._configuration_error(str(exc)) from exc
+        except BaseException:
+            scratch_owner.cleanup()
+            raise
+
+    async def _create_server_resource(self) -> tuple[Any, Any]:
+        if self._server_factory is not None:
+            server = self._server_factory()
+            if inspect.isawaitable(server):
+                server = await server
+            return server, None
+        return await asyncio.to_thread(self._create_real_server)
+
+    async def _destroy_server_resource(self, server: Any, scratch_owner: Any) -> None:
+        process = getattr(server, "_proc", None)
+        process_group: int | None = None
+        pid = getattr(process, "pid", None)
+        if type(pid) is int and pid > 0:
+            try:
+                candidate_group = os.getpgid(pid)
+                if candidate_group == pid and candidate_group != os.getpgrp():
+                    process_group = candidate_group
+            except ProcessLookupError:
+                pass
+        try:
+            if process_group is not None:
+                try:
+                    os.killpg(process_group, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            if server is not None:
+                kill = getattr(server, "kill", None)
+                if callable(kill):
+                    if inspect.iscoroutinefunction(kill):
+                        await kill()
+                    else:
+                        result = await asyncio.to_thread(kill)
+                        if inspect.isawaitable(result):
+                            await result
+        finally:
+            if process_group is not None:
+                try:
+                    os.killpg(process_group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if scratch_owner is not None:
+                await asyncio.to_thread(scratch_owner.cleanup)
+
+    def _schedule_creation_reaper(
+        self,
+        creation: asyncio.Task[tuple[Any, Any]],
+    ) -> None:
+        if creation in self._creation_reapers:
+            return
+
+        async def reap() -> None:
+            try:
+                server, scratch_owner = await creation
+            except BaseException:
+                return
+            try:
+                await self._destroy_server_resource(server, scratch_owner)
+            except BaseException:
+                # A reaper owns no user-visible request. Its sole job is to
+                # make the best possible cleanup attempt without leaking an
+                # unobserved background exception.
+                return
+
+        reaper = asyncio.create_task(reap())
+        self._creation_reapers[creation] = reaper
+
+        def finished(_: asyncio.Task[None]) -> None:
+            self._creation_reapers.pop(creation, None)
+
+        reaper.add_done_callback(finished)
 
     async def _ensure_server_locked(self) -> Any:
         if self._closed:
             raise self._configuration_error("compiler is closed")
         if self._server is not None:
             return self._server
-        if self._server_factory is not None:
-            server = self._server_factory()
-            if inspect.isawaitable(server):
-                server = await server
-        else:
-            server = await asyncio.to_thread(self._create_real_server)
+        if self._creation_task is None:
+            self._creation_task = asyncio.create_task(self._create_server_resource())
+        creation = self._creation_task
+        try:
+            server, scratch_owner = await asyncio.shield(creation)
+        except asyncio.CancelledError:
+            if self._creation_task is creation:
+                self._creation_task = None
+            self._schedule_creation_reaper(creation)
+            raise
+        except BaseException:
+            if self._creation_task is creation:
+                self._creation_task = None
+            raise
+        if self._creation_task is creation:
+            self._creation_task = None
+        if self._closed:
+            await self._destroy_server_resource(server, scratch_owner)
+            raise self._configuration_error("compiler is closed")
         self._server = server
+        self._sandbox_tempdir = scratch_owner
         return server
 
     async def _kill_server_locked(self) -> None:
         server = self._server
+        scratch_owner = self._sandbox_tempdir
         self._server = None
+        self._sandbox_tempdir = None
         if server is None:
+            if scratch_owner is not None:
+                await asyncio.to_thread(scratch_owner.cleanup)
             return
-        kill = getattr(server, "kill", None)
-        if callable(kill):
-            result = kill()
-            if inspect.isawaitable(result):
-                await result
+        await self._destroy_server_resource(server, scratch_owner)
 
     async def _run_locked(self, source: str, timeout_s: float) -> Any:
         server = await self._ensure_server_locked()
@@ -636,7 +1053,9 @@ class LeanInteractCompiler:
                 command,
                 timeout=float(timeout_s),
             )
-        return await asyncio.wait_for(operation, timeout=float(timeout_s) + 0.25)
+        if inspect.isawaitable(operation):
+            return await operation
+        return operation
 
     def _response_result(
         self,
@@ -645,10 +1064,8 @@ class LeanInteractCompiler:
         started_at: float,
         source_digest: str,
     ) -> CompilerResult:
-        messages = list(_field(response, "messages", []) or [])
-        sorries = list(_field(response, "sorries", []) or [])
+        messages, sorries, response_message = _validated_response_messages(response)
         errors = [message for message in messages if _field(message, "severity", "") == "error"]
-        response_message = str(_field(response, "message", "") or "").strip()
         has_sorry = bool(sorries) or any(
             "declaration uses 'sorry'" in str(_field(message, "data", "")).lower()
             or "declaration uses `sorry`" in str(_field(message, "data", "")).lower()
@@ -677,6 +1094,7 @@ class LeanInteractCompiler:
             exit_code=None,
             elapsed_s=_elapsed(started_at),
             source_hash=source_digest,
+            failure_kind="none" if success else "proof",
         )
 
     async def compile(
@@ -698,47 +1116,86 @@ class LeanInteractCompiler:
                 started_at,
                 error=str(exc),
                 source_hash=source_digest,
+                failure_kind="configuration",
             )
 
-        async with self._lock:
-            try:
+        entered_lock = False
+
+        async def operation() -> CompilerResult:
+            nonlocal entered_lock
+            async with self._lock:
+                entered_lock = True
                 response = await self._run_locked(source, timeout_s)
-            except (asyncio.TimeoutError, TimeoutError) as exc:
+                try:
+                    return self._response_result(
+                        response,
+                        started_at=started_at,
+                        source_digest=source_digest,
+                    )
+                except LeanResponseProtocolError:
+                    await self._kill_server_locked()
+                    raise
+
+        async def cleanup_active_server() -> None:
+            async with self._lock:
                 await self._kill_server_locked()
-                detail = str(exc).strip()
-                suffix = f": {detail}" if detail else ""
-                return _failure_result(
-                    started_at,
-                    error=f"LeanInteract compilation timed out after {float(timeout_s):g}s{suffix}",
-                    source_hash=source_digest,
-                    timed_out=True,
-                )
-            except LeanCompilerConfigurationError as exc:
-                await self._kill_server_locked()
-                return _failure_result(
-                    started_at,
-                    error=str(exc),
-                    source_hash=source_digest,
-                )
-            except Exception as exc:
-                await self._kill_server_locked()
-                return _failure_result(
-                    started_at,
-                    error=f"{type(exc).__name__}: {exc}",
-                    source_hash=source_digest,
-                )
-            return self._response_result(
-                response,
+
+        async def cleanup_if_owned() -> None:
+            if not entered_lock:
+                return
+            cleanup = asyncio.create_task(cleanup_active_server())
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                # Preserve cleanup under repeated caller cancellation. The
+                # task remains independently scheduled if cancellation wins.
+                await asyncio.shield(cleanup)
+                raise
+
+        try:
+            return await asyncio.wait_for(operation(), timeout=float(timeout_s))
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            await cleanup_if_owned()
+            detail = str(exc).strip()
+            suffix = f": {detail}" if detail else ""
+            return _failure_result(
+                started_at,
+                error=f"LeanInteract compilation timed out after {float(timeout_s):g}s{suffix}",
+                source_hash=source_digest,
+                timed_out=True,
+                failure_kind="timeout",
+            )
+        except asyncio.CancelledError:
+            await cleanup_if_owned()
+            raise
+        except LeanCompilerConfigurationError as exc:
+            await cleanup_if_owned()
+            return _failure_result(
                 started_at=started_at,
-                source_digest=source_digest,
+                error=str(exc),
+                source_hash=source_digest,
+                failure_kind="configuration",
+            )
+        except Exception as exc:
+            await cleanup_if_owned()
+            return _failure_result(
+                started_at,
+                error=f"{type(exc).__name__}: {exc}",
+                source_hash=source_digest,
+                failure_kind="infrastructure",
             )
 
     async def close(self) -> None:
         async with self._lock:
-            if self._closed:
-                return
             self._closed = True
+            creation = self._creation_task
+            self._creation_task = None
+            if creation is not None:
+                self._schedule_creation_reaper(creation)
             await self._kill_server_locked()
+        while self._creation_reapers:
+            reapers = tuple(self._creation_reapers.values())
+            await asyncio.shield(asyncio.gather(*reapers, return_exceptions=True))
 
     async def __aenter__(self) -> "LeanInteractCompiler":
         return self

@@ -141,7 +141,12 @@ class MiniF2FJsonlLoaderTests(unittest.TestCase):
             first["splits"]["valid"]["split_sha256"],
             reordered_mapping_manifest["splits"]["valid"]["split_sha256"],
         )
-        self.assertEqual(first["dataset_revision"], "f4fc25ce830b0ecadc9e626827e8730bf74610c2")
+        self.assertIsNone(first["dataset_revision"])
+        self.assertFalse(first["revision_attested"])
+        self.assertEqual(
+            first["expected_dataset_revision"],
+            "f4fc25ce830b0ecadc9e626827e8730bf74610c2",
+        )
         self.assertEqual(first["splits"]["valid"]["count"], 55)
         self.assertEqual(first["splits"]["test"]["count"], 3)
         self.assertRegex(first["splits"]["valid"]["split_sha256"], r"^[0-9a-f]{64}$")
@@ -181,6 +186,7 @@ class PinnedMiniF2FDatasetTests(unittest.TestCase):
     def test_pinned_parquet_layout_has_expected_counts_and_split_local_identity(self) -> None:
         valid = load_minif2f(PINNED_DATASET, "valid")
         test = load_minif2f(PINNED_DATASET, "test")
+        manifest = dataset_manifest(PINNED_DATASET)
 
         self.assertEqual(len(valid), 244)
         self.assertEqual(len(test), 244)
@@ -189,6 +195,19 @@ class PinnedMiniF2FDatasetTests(unittest.TestCase):
         self.assertEqual(sum(problem.problem_id == "amc12b_2020_21" for problem in valid), 1)
         self.assertEqual(sum(problem.problem_id == "amc12b_2020_21" for problem in test), 1)
         self.assertTrue(all("nl_proof" not in problem.to_dict() for problem in valid + test))
+        self.assertTrue(manifest["revision_attested"])
+        self.assertEqual(
+            manifest["dataset_revision"],
+            "f4fc25ce830b0ecadc9e626827e8730bf74610c2",
+        )
+        self.assertEqual(
+            manifest["splits"]["valid"]["source_files"][0]["sha256"],
+            "5840f19bebaea55d888ff9d64a408de2920573f491a27dd237a8a1e10ec6300b",
+        )
+        self.assertEqual(
+            manifest["splits"]["test"]["source_files"][0]["sha256"],
+            "95cf852f61754d69800341c672752403dfae3173eb7b2c80da89a3ccea491101",
+        )
 
 
 if __name__ == "__main__":

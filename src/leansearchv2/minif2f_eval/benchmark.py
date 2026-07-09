@@ -12,6 +12,15 @@ from .schema import MiniF2FProblem
 
 
 DATASET_REVISION = "f4fc25ce830b0ecadc9e626827e8730bf74610c2"
+PINNED_PARQUET_SHA256 = {
+    "valid": "5840f19bebaea55d888ff9d64a408de2920573f491a27dd237a8a1e10ec6300b",
+    "test": "95cf852f61754d69800341c672752403dfae3173eb7b2c80da89a3ccea491101",
+}
+PINNED_PARQUET_NAMES = {
+    "valid": "validation-00000-of-00001.parquet",
+    "test": "test-00000-of-00001.parquet",
+}
+PINNED_SPLIT_COUNT = 244
 PINNED_COLUMNS = (
     "id",
     "split",
@@ -254,9 +263,21 @@ def dataset_manifest(root: str | Path) -> dict[str, Any]:
         "problem_ids": valid_ids,
         "problem_ids_sha256": _canonical_sha256(valid_ids),
     }
+    revision_attested = all(
+        splits[split]["count"] == PINNED_SPLIT_COUNT
+        and len(splits[split]["source_files"]) == 1
+        and Path(splits[split]["source_files"][0]["path"]).name
+        == PINNED_PARQUET_NAMES[split]
+        and splits[split]["source_files"][0]["sha256"]
+        == PINNED_PARQUET_SHA256[split]
+        for split in ("valid", "test")
+    )
     return {
         "schema_version": 1,
-        "dataset_revision": DATASET_REVISION,
+        "dataset_revision": DATASET_REVISION if revision_attested else None,
+        "expected_dataset_revision": DATASET_REVISION,
+        "revision_attested": revision_attested,
+        "pinned_parquet_sha256": dict(PINNED_PARQUET_SHA256),
         "splits": splits,
         "validation_subsets": subsets,
     }

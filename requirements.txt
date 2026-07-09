@@ -27,4 +27,4 @@ cuvs-cu12==25.12.0
 cupy-cuda12x==13.6.0
 
 # Prove task only (also needs elan/lake on PATH)
-lean-interact>=0.5
+lean-interact>=0.11.4

@@ -67,6 +67,16 @@ class MiniF2FProblem(JsonRecord):
     category: str | None = None
 
 
+COMPILER_FAILURE_KINDS = {
+    "none",
+    "proof",
+    "rejected",
+    "timeout",
+    "configuration",
+    "infrastructure",
+}
+
+
 @dataclass(frozen=True)
 class CompilerResult(JsonRecord):
     success: bool
@@ -80,6 +90,20 @@ class CompilerResult(JsonRecord):
     exit_code: int | None
     elapsed_s: float
     source_hash: str | None = None
+    failure_kind: str = "none"
+
+    def __post_init__(self) -> None:
+        if self.failure_kind not in COMPILER_FAILURE_KINDS:
+            allowed = ", ".join(sorted(COMPILER_FAILURE_KINDS))
+            raise ValueError(f"failure_kind must be one of: {allowed}")
+        if self.success and self.failure_kind != "none":
+            raise ValueError("a successful compiler result must have failure_kind='none'")
+        if not self.success and self.failure_kind == "none":
+            raise ValueError("an unsuccessful compiler result must have a non-none failure_kind")
+        if self.timed_out != (self.failure_kind == "timeout"):
+            raise ValueError("timed_out must be true exactly when failure_kind='timeout'")
+        if self.rejected != (self.failure_kind == "rejected"):
+            raise ValueError("rejected must be true exactly when failure_kind='rejected'")
 
 
 @dataclass(frozen=True)

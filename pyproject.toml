@@ -31,7 +31,7 @@ cuvs = [
 # Lean 4 REPL via lean-interact (only needed for the prove task; requires
 # elan/lake on PATH). Install with `pip install -e ".[lean]"`.
 lean = [
-    "lean-interact>=0.5",
+    "lean-interact>=0.11.4",
 ]
 
 [build-system]
