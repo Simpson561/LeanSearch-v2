@@ -1,8 +1,10 @@
 """Tiny config helper.
 
-Reads ``config.yaml`` from the repository root, then layers ``config.local.yaml``
-on top if it exists. Each setting can also be overridden by an environment
-variable of the same name; environment variables win over both files.
+Reads ``config.yaml`` from the repository root, or a config file selected by
+``CONFIG_PATH`` / ``LEANSEARCH_CONFIG`` / ``LEANSEARCHV2_CONFIG``, then layers
+``config.local.yaml`` on top if it exists. Each setting can also be overridden
+by an environment variable of the same name; environment variables win over
+both files.
 """
 
 from __future__ import annotations
@@ -41,10 +43,18 @@ def _load_yaml(path: Path) -> dict[str, Any]:
 _CACHE: dict[str, Any] | None = None
 
 
+def _base_config_path() -> Path:
+    for env_key in ("CONFIG_PATH", "LEANSEARCH_CONFIG", "LEANSEARCHV2_CONFIG"):
+        value = os.environ.get(env_key)
+        if value:
+            return Path(value)
+    return REPO_ROOT / "config.yaml"
+
+
 def _config() -> dict[str, Any]:
     global _CACHE
     if _CACHE is None:
-        base_path = Path(os.environ.get("LEANSEARCHV2_CONFIG", REPO_ROOT / "config.yaml"))
+        base_path = _base_config_path()
         cfg = _load_yaml(base_path)
         local_path = REPO_ROOT / "config.local.yaml"
         if local_path.exists():
@@ -54,6 +64,7 @@ def _config() -> dict[str, Any]:
 
 
 def _resolve(value: str) -> str:
+    value = os.path.expanduser(os.path.expandvars(value))
     if _HF_REPO_ID.match(value):
         return value
     p = Path(value)

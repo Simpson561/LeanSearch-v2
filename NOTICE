@@ -1,0 +1,14 @@
+LeanSearch v2 Graph Retrieval Extension
+Copyright 2026 Simpson561
+
+This repository is derived from FrenzyMath/LeanSearch-v2. The upstream
+LeanSearch v2 code remains licensed under the Apache License 2.0 in LICENSE.
+
+The separable graph-retrieval, asset-packaging, and Docker-deployment additions
+introduced by this fork are also available under the MIT License in
+LICENSE-MIT. Modifications to upstream Apache-2.0 files remain subject to the
+Apache License 2.0.
+
+Models, Mathlib corpora, cuVS indexes, and graph artifacts are external assets.
+They are not relicensed by LICENSE-MIT; see THIRD_PARTY_NOTICES.md and the
+metadata distributed with each asset bundle.

@@ -48,3 +48,40 @@
 #   max_docstring_tokens: 800
 #   max_dependency_items: 96     # cap on dependencies injected per prompt
 #   max_dependency_item_tokens: 400
+
+# Enable graph-augmented standard search after building a graph artifact.
+# The current recommended default is the real Jixia dep-only graph. It is useful
+# as a high-recall candidate generator; use top-k preservation when no local
+# reranker is available, and treat dep+rev_dep / same-module / co-premise as
+# ablations until reranked evidence supports them.
+# graph:
+#   graph_augment: false
+#   artifact_dir: artifacts/graph_standard_real/jixia_merged_graph_dep_only
+#   graph_artifact_dir: artifacts/graph_standard_real/jixia_merged_graph_dep_only
+#   graph_edge_profile: dep_only
+#   initial_top_n: 50
+#   graph_seed_top_n: 50
+#   graph_expand_m: 200
+#   final_top_k: 100
+#   preserve_standard_top_k: 10
+#   preserve_top_k: 10
+#   graph_only_slots_after_preserved: 0
+#   restart_probability: 0.15
+#   ppr_restart_prob: 0.15
+#   max_iterations: 50
+#   ppr_max_iter: 50
+#   tolerance: 1.0e-6
+#   ppr_tol: 1.0e-6
+#   alpha: 1.0
+#   beta: 1.0
+#   gamma: 0.05
+#   rerank_graph_union: false
+#   reranker_required: false
+#   rank_fusion: none             # optional experimental: qwen_ppr_zscore
+#   ppr_zscore_weight: 0.005
+#   edge_weights:
+#     dep: 1.0
+#     rev_dep: 0.0
+#     same_module: 0.0
+#     semantic_knn: 0.0
+#     co_premise: 0.0

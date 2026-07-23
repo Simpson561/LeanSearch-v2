@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .config import get
 
@@ -28,6 +28,8 @@ class ResultData(BaseModel):
 
 
 class SearchResult(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     result: ResultData
     distance: float
 
@@ -47,8 +49,25 @@ class StandardClient:
         *,
         rerank: bool = True,
         retrieve_k: int | None = None,
+        graph_augment: bool = False,
+        graph_initial_top_n: int | None = None,
+        graph_expand_m: int | None = None,
+        graph_final_top_k: int | None = None,
+        rank_fusion: str | None = None,
+        return_metadata: bool | None = None,
     ) -> list[SearchResult]:
-        results = await self.search_batch([query], top_k, rerank=rerank, retrieve_k=retrieve_k)
+        results = await self.search_batch(
+            [query],
+            top_k,
+            rerank=rerank,
+            retrieve_k=retrieve_k,
+            graph_augment=graph_augment,
+            graph_initial_top_n=graph_initial_top_n,
+            graph_expand_m=graph_expand_m,
+            graph_final_top_k=graph_final_top_k,
+            rank_fusion=rank_fusion,
+            return_metadata=return_metadata,
+        )
         return results[0]
 
     async def search_batch(
@@ -58,10 +77,28 @@ class StandardClient:
         *,
         rerank: bool = True,
         retrieve_k: int | None = None,
+        graph_augment: bool = False,
+        graph_initial_top_n: int | None = None,
+        graph_expand_m: int | None = None,
+        graph_final_top_k: int | None = None,
+        rank_fusion: str | None = None,
+        return_metadata: bool | None = None,
     ) -> list[list[SearchResult]]:
         body: dict[str, Any] = {"query": queries, "num_results": top_k, "rerank": rerank}
         if retrieve_k is not None:
             body["retrieve_k"] = retrieve_k
+        if return_metadata is not None:
+            body["return_metadata"] = return_metadata
+        if graph_augment:
+            body["graph_augment"] = True
+            if graph_initial_top_n is not None:
+                body["graph_initial_top_n"] = graph_initial_top_n
+            if graph_expand_m is not None:
+                body["graph_expand_m"] = graph_expand_m
+            if graph_final_top_k is not None:
+                body["graph_final_top_k"] = graph_final_top_k
+            if rank_fusion is not None:
+                body["rank_fusion"] = rank_fusion
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             r = await client.post(f"{self.url}/search", json=body)
             r.raise_for_status()

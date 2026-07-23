@@ -7,17 +7,22 @@ Qwen3-Reranker-8B (HuggingFace, one replica per GPU) for cross-encoder rerank.
 from __future__ import annotations
 
 import pickle
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import cupy as cp
 import numpy as np
 import torch
 from cuvs.neighbors import cagra
-from sentence_transformers import SentenceTransformer
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from .deploy import choose_pipeline_devices
+from .graph.artifact import load_graph_artifact
+from .graph.augment import CandidateScore, augment_candidates
+from .graph.config import GraphConfig
 from .standard_client import ResultData, SearchResult
 
 
@@ -28,6 +33,36 @@ _PREFIX = (
     "<|im_start|>user\n"
 )
 _SUFFIX = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+
+def _zscore(values: list[float]) -> list[float]:
+    if not values:
+        return []
+    mean = float(np.mean(values))
+    stdev = float(np.std(values))
+    if stdev <= 0.0:
+        return [0.0 for _ in values]
+    return [(value - mean) / stdev for value in values]
+
+
+def apply_qwen_ppr_zscore_fusion(
+    rows: list[dict[str, Any]],
+    *,
+    weight: float = 0.005,
+) -> list[dict[str, Any]]:
+    """Rank graph-union rows by ``qwen_score + weight * PPR_zscore``.
+
+    This is the optional scoring-layer candidate from the fixed-budget
+    diagnostics. It is disabled by default because its bootstrap nDCG
+    confidence intervals crossed zero; deployment configs must opt into it
+    explicitly with ``rank_fusion=qwen_ppr_zscore``.
+    """
+    scored = [dict(row) for row in rows]
+    ppr_zscores = _zscore([float(row.get("graph_score") or 0.0) for row in scored])
+    for row, ppr_zscore in zip(scored, ppr_zscores):
+        row["ppr_score_zscore_within_query"] = ppr_zscore
+        row["fusion_score"] = float(row.get("qwen_score") or 0.0) + weight * ppr_zscore
+    return sorted(scored, key=lambda row: (-float(row["fusion_score"]), int(row.get("_position", 0))))
 
 
 class RetrievalPipeline:
@@ -46,11 +81,39 @@ class RetrievalPipeline:
         reranker_model_path: str,
         num_gpus: int | None = None,
         gpu_memory_utilization: float = 0.9,
+        graph_config: GraphConfig | None = None,
+        device_policy: str = "auto",
+        embedding_dtype: str | None = None,
+        max_rerank_batch_size: int | None = None,
+        reranker_required: bool | None = None,
     ) -> None:
+        if embedding_dtype not in {None, "float32", "float16", "bfloat16"}:
+            raise ValueError(
+                "embedding_dtype must be one of: float32, float16, bfloat16, or None"
+            )
+        if max_rerank_batch_size is not None and (
+            type(max_rerank_batch_size) is not int or max_rerank_batch_size < 1
+        ):
+            raise ValueError("max_rerank_batch_size must be a positive integer or None")
+        if reranker_required is not None and type(reranker_required) is not bool:
+            raise ValueError("reranker_required must be a bool or None")
         self.vectordb_dir = Path(vectordb_dir)
         self.embedding_model_path = embedding_model_path
         self.reranker_model_path = reranker_model_path
         self.gpu_memory_utilization = gpu_memory_utilization
+        self.graph_config = graph_config or GraphConfig()
+        self.device_policy = device_policy
+        self.embedding_dtype = embedding_dtype
+        self.max_rerank_batch_size = max_rerank_batch_size
+        self.reranker_required = (
+            self.graph_config.reranker_required
+            if reranker_required is None
+            else reranker_required
+        )
+        self._rerank_profile_local = threading.local()
+        self._graph_artifact = None
+        self._graph_artifact_path: Path | None = None
+        self.startup_memory_log: dict[str, Any] = {}
 
         print(f"Loading vector database from {self.vectordb_dir}")
 
@@ -63,19 +126,25 @@ class RetrievalPipeline:
             self.texts = pickle.load(f)
 
         total_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
-        self.num_gpus = num_gpus if num_gpus is not None else total_gpus
-        self.num_gpus = max(0, min(self.num_gpus, total_gpus))
+        device_plan = choose_pipeline_devices(
+            total_visible_gpus=total_gpus,
+            requested_num_gpus=num_gpus,
+            device_policy=device_policy,
+        )
+        self.num_gpus = int(device_plan["num_gpus"])
+        self.embedding_device = str(device_plan["embedding_device"])
+        self.reranker_devices = list(device_plan["reranker_devices"])
+        self.startup_memory_log["device_policy"] = device_plan["device_policy"]
+        self.startup_memory_log["visible_gpu_count"] = total_gpus
+        if torch.cuda.is_available() and total_gpus:
+            self.startup_memory_log["gpu_name"] = torch.cuda.get_device_name(0)
 
-        if self.num_gpus == 0:
-            raise RuntimeError("No GPU available. This pipeline requires GPU.")
-
-        self.embedding_device = "cuda:0"
         self._load_cuvs_index()
-        self.reranker_devices = [f"cuda:{i}" for i in range(1, self.num_gpus)]
 
         print(f"\n{'=' * 60}")
         print(f"GPU Allocation:")
         print(f"  Available: {total_gpus}, Using: {self.num_gpus}")
+        print(f"  Device policy: {self.startup_memory_log['device_policy']}")
         print(f"  Embedding: {self.embedding_device}")
         print(f"  Vector index: cuvs")
         print(f"  Reranker: HuggingFace Qwen3-Reranker (yes/no 2-way log_softmax)")
@@ -103,8 +172,24 @@ class RetrievalPipeline:
         free, total = torch.cuda.mem_get_info(gpu_idx)
         return free / (1024**3), total / (1024**3)
 
+    def _record_memory_snapshot(self, label: str) -> None:
+        if not torch.cuda.is_available() or self.num_gpus <= 0:
+            return
+        allocated = torch.cuda.memory_allocated(0) / (1024**3)
+        reserved = torch.cuda.memory_reserved(0) / (1024**3)
+        free, total = self._get_gpu_free_memory(0)
+        self.startup_memory_log[label] = {
+            "allocated_gib": allocated,
+            "reserved_gib": reserved,
+            "free_gib": free,
+            "total_gib": total,
+        }
+
     def _load_models(self) -> None:
         import sys
+
+        from sentence_transformers import SentenceTransformer
+        from transformers import AutoModelForCausalLM, AutoTokenizer
 
         torch.cuda.empty_cache()
         free_gib, total_gib = self._get_gpu_free_memory(0)
@@ -113,10 +198,22 @@ class RetrievalPipeline:
 
         print(f"Loading embedding model from {self.embedding_model_path}...")
         sys.stdout.flush()
+        embedding_kwargs: dict[str, Any] = {}
+        if self.embedding_dtype is not None:
+            embedding_kwargs["model_kwargs"] = {
+                "torch_dtype": {
+                    "float32": torch.float32,
+                    "float16": torch.float16,
+                    "bfloat16": torch.bfloat16,
+                }[self.embedding_dtype]
+            }
         self.embedding_model = SentenceTransformer(
-            self.embedding_model_path, device=self.embedding_device
+            self.embedding_model_path,
+            device=self.embedding_device,
+            **embedding_kwargs,
         )
         print("Embedding model loaded")
+        self._record_memory_snapshot("after_embedding_load")
         sys.stdout.flush()
 
         torch.cuda.synchronize()
@@ -156,6 +253,7 @@ class RetrievalPipeline:
                 .eval()
             )
             self.reranker_models.append(m)
+        self._record_memory_snapshot("after_reranker_load")
 
         print(f"\n{'=' * 60}")
         print(f"All {len(self.reranker_models)} reranker replica(s) ready")
@@ -209,9 +307,14 @@ class RetrievalPipeline:
             stacked = torch.nn.functional.log_softmax(stacked, dim=1)
             return stacked[:, 1].exp().tolist()
 
-    def _build_result(self, i: int, distance: float) -> SearchResult:
-        return SearchResult(
-            result=ResultData(
+    def _build_result(
+        self,
+        i: int,
+        distance: float,
+        graph_metadata: dict | None = None,
+    ) -> SearchResult:
+        payload = {
+            "result": ResultData(
                 module_name=self.data[i].get("module_name", []),
                 kind=self.data[i].get("kind", ""),
                 name=self.data[i].get("name", []),
@@ -222,8 +325,64 @@ class RetrievalPipeline:
                 informal_name=self.data[i].get("informal_name"),
                 informal_description=self.data[i].get("informal_description"),
             ),
-            distance=float(distance),
+            "distance": float(distance),
+        }
+        if graph_metadata:
+            payload.update(graph_metadata)
+        return SearchResult(**payload)
+
+    def _graph_request_config(
+        self,
+        *,
+        top_k: int,
+        graph_augment: bool,
+        graph_initial_top_n: int | None,
+        graph_expand_m: int | None,
+        graph_final_top_k: int | None,
+        rank_fusion: str | None = None,
+    ) -> GraphConfig:
+        updates = {
+            "graph_augment": graph_augment,
+            "final_top_k": graph_final_top_k or self.graph_config.final_top_k or top_k,
+        }
+        if graph_initial_top_n is not None:
+            updates["initial_top_n"] = graph_initial_top_n
+        if graph_expand_m is not None:
+            updates["graph_expand_m"] = graph_expand_m
+        if rank_fusion is not None:
+            updates["rank_fusion"] = rank_fusion
+        return replace(self.graph_config, **updates)
+
+    def _get_graph_artifact(self, cfg: GraphConfig):
+        artifact_dir = Path(cfg.artifact_dir) if cfg.artifact_dir else self.vectordb_dir / "graph"
+        if self._graph_artifact is None or self._graph_artifact_path != artifact_dir:
+            self._graph_artifact = load_graph_artifact(artifact_dir)
+            self._graph_artifact_path = artifact_dir
+        return self._graph_artifact
+
+    def _augment_with_graph(
+        self,
+        standard_candidates: list[CandidateScore],
+        cfg: GraphConfig,
+    ) -> list[CandidateScore]:
+        artifact = self._get_graph_artifact(cfg)
+        return augment_candidates(
+            standard_candidates,
+            artifact=artifact,
+            config=cfg,
+            final_top_k=cfg.final_top_k or len(standard_candidates),
         )
+
+    def _graph_metadata(self, candidate: CandidateScore) -> dict:
+        metadata = {
+            "graph_score": candidate.graph_score,
+            "seed_source": candidate.seed_source,
+        }
+        if candidate.graph_evidence:
+            metadata["graph_evidence"] = candidate.graph_evidence
+        if candidate.combined_score is not None:
+            metadata["combined_score"] = candidate.combined_score
+        return metadata
 
     def search(
         self,
@@ -232,16 +391,36 @@ class RetrievalPipeline:
         return_profile: bool = False,
         rerank: bool = True,
         retrieve_k: int | None = None,
+        graph_augment: bool = False,
+        graph_initial_top_n: int | None = None,
+        graph_expand_m: int | None = None,
+        graph_final_top_k: int | None = None,
+        rank_fusion: str | None = None,
+        return_metadata: bool = True,
     ) -> list[SearchResult] | tuple[list[SearchResult], dict]:
         """Retrieve the top `top_k` results for `query`.
 
-        - `rerank=True` (default): cuVS-retrieve `retrieve_k` candidates
-          (default `max(top_k * 2, 50)` when reranking), pass them through
-          the reranker, return the top `top_k` by rerank score.
-        - `rerank=False`: cuVS-retrieve `top_k` candidates directly and
-          return them ordered by embedding distance (retriever-only).
+        Graph augmentation is opt-in. With `graph_augment=False`, this method
+        follows the existing embedding/reranker code path. With
+        `graph_augment=True`, standard candidates seed query-personalized
+        PageRank over the configured declaration graph, graph-only candidates
+        are merged into the pool, and the merged pool is reranked when the
+        reranker is enabled.
         """
         profile: dict = {}
+        rerank_local = getattr(self, "_rerank_profile_local", None)
+        if rerank_local is None:
+            rerank_local = threading.local()
+            self._rerank_profile_local = rerank_local
+        rerank_local.events = []
+        graph_cfg = self._graph_request_config(
+            top_k=top_k,
+            graph_augment=graph_augment,
+            graph_initial_top_n=graph_initial_top_n,
+            graph_expand_m=graph_expand_m,
+            graph_final_top_k=graph_final_top_k,
+            rank_fusion=rank_fusion,
+        )
 
         t0 = time.time()
         q = f"Instruction: {self.INSTRUCTION}. Query: {query}"
@@ -251,6 +430,8 @@ class RetrievalPipeline:
 
         if retrieve_k is None:
             retrieve_k = max(top_k * 2, 50) if rerank else top_k
+        if graph_cfg.graph_augment:
+            retrieve_k = max(retrieve_k, graph_cfg.initial_top_n)
 
         t0 = time.time()
         distances, indices = self._search_cuvs(emb, retrieve_k)
@@ -259,6 +440,15 @@ class RetrievalPipeline:
         profile["retrieval_backend"] = "cuvs"
         profile["num_candidates"] = len(candidates)
         profile["reranked"] = bool(rerank)
+        profile["graph_augmented"] = bool(graph_cfg.graph_augment)
+        profile["rank_fusion"] = graph_cfg.rank_fusion
+        profile["graph_expand_m"] = graph_cfg.graph_expand_m
+        profile["candidate_top_k_before_rerank"] = retrieve_k
+        profile["embedding_dtype"] = getattr(self, "embedding_dtype", None) or "model_default"
+        profile["max_rerank_batch_size"] = getattr(
+            self, "max_rerank_batch_size", None
+        )
+        profile["reranker_required"] = getattr(self, "reranker_required", False)
 
         if not candidates:
             if return_profile:
@@ -269,7 +459,21 @@ class RetrievalPipeline:
 
         if not rerank:
             t0 = time.time()
-            results = [self._build_result(i, d) for i, d in candidates[:top_k]]
+            if graph_cfg.graph_augment:
+                n = len(candidates)
+                standard = [
+                    CandidateScore(index=i, standard_score=(n - rank) / n, distance=d)
+                    for rank, (i, d) in enumerate(candidates)
+                ]
+                augmented = self._augment_with_graph(standard, graph_cfg)
+                results = [
+                    self._build_result(c.index, c.distance, self._graph_metadata(c) if return_metadata else None)
+                    for c in augmented
+                ]
+                profile["graph_candidates"] = len(augmented)
+                profile["candidate_union_size"] = len(augmented)
+            else:
+                results = [self._build_result(i, d) for i, d in candidates[:top_k]]
             profile["postprocess_time"] = time.time() - t0
             profile["rerank_time"] = 0.0
             profile["total_time"] = (
@@ -294,8 +498,55 @@ class RetrievalPipeline:
 
         t0 = time.time()
         ranked = sorted(zip(candidate_indices, scores), key=lambda x: -x[1])
-        results = [self._build_result(i, dist_map[i]) for i, _ in ranked[:top_k]]
+        if graph_cfg.graph_augment:
+            standard = [
+                CandidateScore(index=i, standard_score=float(score), distance=dist_map[i])
+                for i, score in ranked
+            ]
+            augmented = self._augment_with_graph(standard, graph_cfg)
+            graph_pairs = [self._format_pair(query, self.texts[c.index]) for c in augmented]
+            fallback_scores = [c.combined_score or c.standard_score for c in augmented]
+            graph_scores = self._rerank(graph_pairs, fallback_scores=fallback_scores)
+            rows = [
+                {
+                    "_position": position,
+                    "candidate": candidate,
+                    "qwen_score": float(graph_score),
+                    "graph_score": float(candidate.graph_score or 0.0),
+                }
+                for position, (candidate, graph_score) in enumerate(zip(augmented, graph_scores))
+            ]
+            if graph_cfg.rank_fusion == "qwen_ppr_zscore":
+                fused_rows = apply_qwen_ppr_zscore_fusion(rows, weight=graph_cfg.ppr_zscore_weight)
+            else:
+                fused_rows = sorted(rows, key=lambda row: (-float(row["qwen_score"]), int(row["_position"])))
+            results = []
+            for row in fused_rows[: graph_cfg.final_top_k or top_k]:
+                candidate = row["candidate"]
+                metadata = self._graph_metadata(candidate) if return_metadata else None
+                if metadata is not None:
+                    metadata["graph_rerank_score"] = float(row["qwen_score"])
+                    metadata["rank_fusion"] = graph_cfg.rank_fusion
+                    if "fusion_score" in row:
+                        metadata["fusion_score"] = float(row["fusion_score"])
+                    if "ppr_score_zscore_within_query" in row:
+                        metadata["ppr_score_zscore_within_query"] = float(row["ppr_score_zscore_within_query"])
+                results.append(self._build_result(candidate.index, candidate.distance, metadata))
+            profile["graph_candidates"] = len(augmented)
+            profile["candidate_union_size"] = len(augmented)
+        else:
+            results = [self._build_result(i, dist_map[i]) for i, _ in ranked[:top_k]]
         profile["postprocess_time"] = time.time() - t0
+
+        rerank_events = list(getattr(self._rerank_profile_local, "events", []))
+        profile["rerank_attempted"] = bool(rerank_events)
+        profile["rerank_succeeded"] = bool(rerank_events) and all(
+            event["succeeded"] for event in rerank_events
+        )
+        profile["rerank_fallback_used"] = any(
+            event["fallback_used"] for event in rerank_events
+        )
+        profile["rerank_batches"] = sum(event["batches"] for event in rerank_events)
 
         profile["total_time"] = (
             profile["embedding_time"]
@@ -316,30 +567,77 @@ class RetrievalPipeline:
     ) -> list[float]:
         """Score every (query, doc) pair across the reranker replicas.
 
-        Pairs are evenly chunked across GPUs and scored in parallel through a
-        ``ThreadPoolExecutor``. On unexpected failure the function returns the
-        caller-supplied ``fallback_scores`` (rank-decreasing values in
-        ``[0, 1]`` aligned with retriever order), so the worst case degrades
-        to retriever-only ranking rather than a zeroed tie.
+        Pairs are split into bounded microbatches, assigned round-robin to
+        reranker replicas, and processed serially per device.  When
+        ``reranker_required`` is true, any unavailable replica/OOM/model error
+        propagates instead of silently producing a non-reranked benchmark row.
         """
         if not pairs:
             return []
 
         n = len(self.reranker_models)
-        chunk = (len(pairs) + n - 1) // n
-        chunks = [pairs[i : i + chunk] for i in range(0, len(pairs), chunk)]
+        if n < 1 or len(self.reranker_devices) < n:
+            error = RuntimeError("reranker is unavailable: no model replica is loaded")
+            if self.reranker_required:
+                raise error
+            events = getattr(self._rerank_profile_local, "events", None)
+            if events is not None:
+                events.append({"succeeded": False, "fallback_used": True, "batches": 0})
+            print(f"Warning: {error}; falling back to retriever order")
+            return list(fallback_scores)
 
-        def _job(idx: int, payload: list[str]) -> list[float]:
-            if not payload:
-                return []
-            inputs = self._process_inputs(payload, self.reranker_devices[idx])
-            return self._compute_scores(inputs, self.reranker_models[idx])
+        batch_size = getattr(self, "max_rerank_batch_size", None) or max(
+            1, (len(pairs) + n - 1) // n
+        )
+        batches = [
+            (start, pairs[start : start + batch_size])
+            for start in range(0, len(pairs), batch_size)
+        ]
+        assignments: list[list[tuple[int, list[str]]]] = [[] for _ in range(n)]
+        for batch_index, batch in enumerate(batches):
+            assignments[batch_index % n].append(batch)
+
+        def _device_job(
+            idx: int,
+            payloads: list[tuple[int, list[str]]],
+        ) -> list[tuple[int, list[float]]]:
+            completed: list[tuple[int, list[float]]] = []
+            for start, payload in payloads:
+                inputs = self._process_inputs(payload, self.reranker_devices[idx])
+                completed.append(
+                    (start, self._compute_scores(inputs, self.reranker_models[idx]))
+                )
+            return completed
 
         try:
             with ThreadPoolExecutor(max_workers=n) as ex:
-                futs = [ex.submit(_job, i, c) for i, c in enumerate(chunks) if i < n]
-                chunk_scores = [f.result() for f in futs]
-            return [s for cs in chunk_scores for s in cs]
+                futs = [
+                    ex.submit(_device_job, idx, payloads)
+                    for idx, payloads in enumerate(assignments)
+                    if payloads
+                ]
+                completed = [item for future in futs for item in future.result()]
+            completed.sort(key=lambda item: item[0])
+            scores = [score for _, chunk_scores in completed for score in chunk_scores]
+            if len(scores) != len(pairs):
+                raise RuntimeError(
+                    f"reranker returned {len(scores)} scores for {len(pairs)} pairs"
+                )
+            events = getattr(self._rerank_profile_local, "events", None)
+            if events is not None:
+                events.append(
+                    {"succeeded": True, "fallback_used": False, "batches": len(batches)}
+                )
+            return scores
         except Exception as e:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if self.reranker_required:
+                raise RuntimeError(f"required reranker failed: {e}") from e
+            events = getattr(self._rerank_profile_local, "events", None)
+            if events is not None:
+                events.append(
+                    {"succeeded": False, "fallback_used": True, "batches": len(batches)}
+                )
             print(f"Warning: rerank failed ({e}); falling back to retriever order")
             return list(fallback_scores)
