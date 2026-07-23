@@ -1,6 +1,8 @@
+# SPDX-License-Identifier: MIT
 from __future__ import annotations
 
 import inspect
+import json
 import subprocess
 import tempfile
 import unittest
@@ -263,6 +265,30 @@ class DockerDeployCleanRepoTests(unittest.TestCase):
         self.assertIn("80 GiB", docs)
         self.assertIn("40/48 GiB", docs)
         self.assertIn("may OOM", docs)
+
+    def test_offline_python_license_inventory_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            json_output = Path(td) / "inventory.json"
+            markdown_output = Path(td) / "inventory.md"
+            completed = subprocess.run(
+                [
+                    "python",
+                    "scripts/deploy/generate_license_inventory.py",
+                    "--json-output",
+                    str(json_output),
+                    "--markdown-output",
+                    str(markdown_output),
+                ],
+                cwd=REPO_ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            payload = json.loads(json_output.read_text(encoding="utf-8"))
+            self.assertEqual(payload["scope"], "installed-python-distributions")
+            self.assertTrue(payload["packages"])
+            self.assertTrue(markdown_output.is_file())
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 from __future__ import annotations
 
 import hashlib
@@ -19,6 +20,7 @@ from leansearchv2.asset_bundle import (
     AssetVerificationError,
     _normalize_public_layout,
     build_download_plan,
+    copy_upstream_metadata,
     create_asset_manifest,
     download_graph_artifact,
     download_public_assets,
@@ -54,6 +56,23 @@ def _write_asset_tree(root: Path) -> dict[str, Path]:
 
 
 class DockerOfflineAssetBundleTests(unittest.TestCase):
+    def test_upstream_cards_and_license_files_are_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source = root / "snapshot"
+            _write(source / "README.md", "dataset card\n")
+            _write(source / "LICENSE", "license\n")
+            _write(source / "nested/NOTICE.txt", "notice\n")
+            _write(source / "payload.jsonl", "{}\n")
+
+            copied = copy_upstream_metadata(source, root / "notices")
+
+            self.assertEqual(len(copied), 3)
+            self.assertTrue((root / "notices/README.md").is_file())
+            self.assertTrue((root / "notices/LICENSE").is_file())
+            self.assertTrue((root / "notices/nested/NOTICE.txt").is_file())
+            self.assertFalse((root / "notices/payload.jsonl").exists())
+
     def test_asset_manifest_creation_records_checksums_and_verify_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -350,6 +369,8 @@ class DockerOfflineAssetBundleTests(unittest.TestCase):
             bundle = root / "dist/leansearch_graph_assets_mathlib-v4.28.0-rc1"
             report = verify_asset_bundle(bundle, manifest_path=bundle / "manifest.json")
             self.assertEqual(report["status"], "PASSED")
+            self.assertTrue((bundle / "legal/project/LICENSE").is_file())
+            self.assertTrue((bundle / "legal/project/LICENSE-MIT").is_file())
             graph_source = next(
                 component["source"]
                 for component in (json.loads((bundle / "manifest.json").read_text()))["components"]

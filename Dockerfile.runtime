@@ -28,7 +28,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml requirements.deploy.txt constraints.deploy.txt README.md \
-    LICENSE LICENSE-MIT NOTICE THIRD_PARTY_NOTICES.md /app/
+    LICENSE LICENSE-MIT LICENSE_SCOPE.md NOTICE THIRD_PARTY_NOTICES.md /app/
 COPY src /app/src
 COPY configs /app/configs
 COPY docker /app/docker
@@ -40,7 +40,10 @@ RUN python3 -m pip install --break-system-packages \
         --requirement requirements.deploy.txt \
         --extra-index-url https://pypi.nvidia.com \
     && python3 -m pip install --break-system-packages --no-deps . \
-    && python3 -m pip check
+    && python3 -m pip check \
+    && python3 /app/scripts/deploy/generate_license_inventory.py \
+        --json-output /app/THIRD_PARTY_PYTHON_PACKAGES.json \
+        --markdown-output /app/THIRD_PARTY_PYTHON_PACKAGES.md
 
 RUN chmod +x /app/docker/entrypoint.sh /app/docker/healthcheck.py /app/docker/validate_assets.py \
     && find /app/scripts/assets /app/scripts/deploy -type f -name '*.sh' -exec chmod +x {} \;

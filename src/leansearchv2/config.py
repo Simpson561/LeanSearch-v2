@@ -1,5 +1,8 @@
 """Tiny config helper.
 
+Modified in 2026 by Simpson561 to support deployment-selected configuration.
+Original file and modifications are licensed under Apache-2.0.
+
 Reads ``config.yaml`` from the repository root, or a config file selected by
 ``CONFIG_PATH`` / ``LEANSEARCH_CONFIG`` / ``LEANSEARCHV2_CONFIG``, then layers
 ``config.local.yaml`` on top if it exists. Each setting can also be overridden

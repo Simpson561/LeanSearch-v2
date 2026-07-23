@@ -1,5 +1,8 @@
 """LeanSearch v2 standard-mode retrieval pipeline.
 
+Modified in 2026 by Simpson561 to add graph retrieval and single-GPU controls.
+Original file and modifications are licensed under Apache-2.0.
+
 Qwen3-Embedding-8B for query encoding, cuVS CAGRA for vector search, and
 Qwen3-Reranker-8B (HuggingFace, one replica per GPU) for cross-encoder rerank.
 """

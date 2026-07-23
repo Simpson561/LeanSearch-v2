@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Keep NumPy below 2 for the serialized cuVS corpus and the validated RAPIDS
 # stack. Direct runtime dependencies are pinned in requirements.deploy.txt;
 # this file constrains transitive resolution without duplicating that list.

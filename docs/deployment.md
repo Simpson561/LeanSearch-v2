@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: MIT -->
 # LeanSearch v2 Docker Deployment
 
 LeanSearch v2 deployment uses one unified FastAPI server per GPU. The same
@@ -295,6 +296,26 @@ To update model or corpus versions, download into a new asset directory, verify
 checksums, update the deployment config paths, and record the new manifest.
 Only rebuild the graph artifact when the underlying corpus/reference metadata
 changes; do not rerun Jixia as part of normal Docker packaging.
+
+## License and software inventory
+
+The source distribution is multi-license; see `LICENSE_SCOPE.md`. Asset
+bundles include repository notices plus upstream repository cards/license
+files discovered beside downloaded models and corpora. The graph release also
+contains its own artifact notice, Apache-2.0 text, and provenance record.
+
+The runtime image generates an informational inventory at
+`/app/THIRD_PARTY_PYTHON_PACKAGES.{json,md}`. To regenerate it manually:
+
+```bash
+python scripts/deploy/generate_license_inventory.py \
+  --json-output THIRD_PARTY_PYTHON_PACKAGES.json \
+  --markdown-output THIRD_PARTY_PYTHON_PACKAGES.md
+```
+
+Also preserve the base-image and operating-system notices described in
+`docker/BASE_IMAGE_NOTICES.md`. An inventory is not a substitute for reviewing
+and retaining each upstream license before redistributing a built image.
 
 ## Audit Artifacts
 

@@ -41,10 +41,11 @@ BUNDLE_DIR="${OUTPUT_ROOT}/leansearch_graph_assets_${VERSION}"
 ARCHIVE_BASE="${OUTPUT_ROOT}/leansearch_graph_assets_${VERSION}"
 
 copy_cmds=(
-  "mkdir -p '${BUNDLE_DIR}/cuvs/${VERSION}' '${BUNDLE_DIR}/jsonl/${VERSION}' '${BUNDLE_DIR}/graph/jixia_merged_graph_dep_only'"
+  "mkdir -p '${BUNDLE_DIR}/cuvs/${VERSION}' '${BUNDLE_DIR}/jsonl/${VERSION}' '${BUNDLE_DIR}/graph/jixia_merged_graph_dep_only' '${BUNDLE_DIR}/legal/project'"
   "cp -a '${CUVS_DIR}/.' '${BUNDLE_DIR}/cuvs/${VERSION}/'"
   "cp -a '${JSONL_PATH}' '${BUNDLE_DIR}/jsonl/${VERSION}/lsv2-${VERSION}.jsonl'"
   "cp -a '${GRAPH_DIR}/.' '${BUNDLE_DIR}/graph/jixia_merged_graph_dep_only/'"
+  "cp -a LICENSE LICENSE-MIT LICENSE_SCOPE.md NOTICE THIRD_PARTY_NOTICES.md '${BUNDLE_DIR}/legal/project/'"
 )
 
 if [[ "$INCLUDE_MODELS" == "1" ]]; then
@@ -60,6 +61,23 @@ if [[ "$INCLUDE_MODELS" == "1" ]]; then
 fi
 
 for cmd in "${copy_cmds[@]}"; do
+  echo "+ ${cmd}"
+  if [[ "$DRY_RUN" != "1" ]]; then
+    eval "$cmd"
+  fi
+done
+
+metadata_cmds=(
+  "$PYTHON_BIN scripts/assets/copy_upstream_metadata.py --source '${CUVS_DIR}' --destination '${BUNDLE_DIR}/legal/upstream/cuvs'"
+  "$PYTHON_BIN scripts/assets/copy_upstream_metadata.py --source '$(dirname -- "${JSONL_PATH}")' --destination '${BUNDLE_DIR}/legal/upstream/jsonl'"
+)
+if [[ "$INCLUDE_MODELS" == "1" ]]; then
+  metadata_cmds+=(
+    "$PYTHON_BIN scripts/assets/copy_upstream_metadata.py --source '${MODELS_DIR}/Qwen3-Embedding-8B' --destination '${BUNDLE_DIR}/legal/upstream/Qwen3-Embedding-8B'"
+    "$PYTHON_BIN scripts/assets/copy_upstream_metadata.py --source '${MODELS_DIR}/Qwen3-Reranker-8B' --destination '${BUNDLE_DIR}/legal/upstream/Qwen3-Reranker-8B'"
+  )
+fi
+for cmd in "${metadata_cmds[@]}"; do
   echo "+ ${cmd}"
   if [[ "$DRY_RUN" != "1" ]]; then
     eval "$cmd"

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 paths:
   cuvs_db: /assets/cuvs/mathlib-v4.28.0-rc1
   official_jsonl: /assets/jsonl/mathlib-v4.28.0-rc1/lsv2-mathlib-v4.28.0-rc1.jsonl

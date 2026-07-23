@@ -1,0 +1,36 @@
+{
+  "artifact_name": "jixia_merged_graph_dep_only",
+  "artifact_schema": 1,
+  "builder": {
+    "module": "leansearchv2.graph.build",
+    "release_baseline_commit": "914148ca0cebef165d42680523c69b5c62b1c641",
+    "settings": {
+      "dependency_source": "jixia_merged_jsonl",
+      "infer_text_references": false,
+      "same_module_weight": 0.0,
+      "semantic_knn_weight": 0.0
+    }
+  },
+  "edge_profile": "dep_only",
+  "generated_data_license_notice": "Not covered by LICENSE-MIT; preserve Mathlib and Jixia Apache-2.0 attribution",
+  "graph_statistics": {
+    "directed_edges": 4528330,
+    "nodes": 310579,
+    "structured_type_reference_edges": 4202635,
+    "structured_value_reference_edges": 325695,
+    "text_inferred_edges": 0
+  },
+  "jixia": {
+    "commit": "995437281e103bf3ca7d876dd36dff649d0d42d2",
+    "repository": "https://github.com/frenzymath/jixia"
+  },
+  "mathlib": {
+    "repository": "https://github.com/leanprover-community/mathlib4",
+    "version": "v4.28.0-rc1"
+  },
+  "source_kind": "Jixia merged JSONL typeReferences/valueReferences",
+  "source_material_included": false,
+  "source_material_sha256": "not-recorded",
+  "spdx_license_expression": "Apache-2.0",
+  "upstream_license": "Apache-2.0"
+}

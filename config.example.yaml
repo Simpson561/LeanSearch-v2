@@ -1,3 +1,5 @@
+# Modified in 2026 by Simpson561 to add graph/deployment configuration.
+# Original file and modifications are licensed under Apache-2.0.
 # Example config.local.yaml. Copy to config.local.yaml and edit; the local
 # file overrides config.yaml (which holds repo-wide defaults). Both are read
 # by src/leansearchv2/config.py.

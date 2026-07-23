@@ -1,10 +1,13 @@
+# Modified in 2026 by Simpson561 for mixed-license graph deployment packaging.
+# Original project metadata and modifications are licensed under Apache-2.0.
 [project]
 name = "leansearchv2"
 version = "0.1.0"
 description = "Global premise retrieval for Lean 4 theorem proving."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { file = "LICENSE" }
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE", "LICENSE-MIT", "LICENSE_SCOPE.md", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.29",
@@ -35,7 +38,7 @@ lean = [
 ]
 
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

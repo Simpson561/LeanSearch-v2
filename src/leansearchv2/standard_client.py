@@ -1,5 +1,8 @@
 """HTTP client for the standard-mode retriever endpoint.
 
+Modified in 2026 by Simpson561 to support graph-retrieval request fields.
+Original file and modifications are licensed under Apache-2.0.
+
 Reasoning mode and the prove task consume the retriever exclusively through
 this client; nothing here imports `pipeline.py` (which pulls in cuVS/torch),
 so the client is CPU-only and can run anywhere with network access.

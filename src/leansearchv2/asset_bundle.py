@@ -36,6 +36,21 @@ REQUIRED_CUVS_FILES = ("metadata.pkl", "texts.pkl", "cuvs_index.bin")
 REQUIRED_GRAPH_FILES = ("nodes.json", "edges.json", "edge_stats.json", "graph_adjacency.npz")
 REQUIRED_MODEL_FILES = ("config.json", "tokenizer.json")
 DEFAULT_JSONL_NAME = f"lsv2-{MATHLIB_VERSION}.jsonl"
+UPSTREAM_NOTICE_NAMES = {
+    "license",
+    "license.md",
+    "license.txt",
+    "copying",
+    "copying.md",
+    "copying.txt",
+    "notice",
+    "notice.md",
+    "notice.txt",
+    "readme.md",
+    "readme.txt",
+    "model_card.md",
+    "dataset_info.json",
+}
 
 PUBLIC_ASSETS = (
     {
@@ -119,6 +134,25 @@ def _iter_files(path: Path) -> Iterable[Path]:
             yield child
 
 
+def copy_upstream_metadata(source: str | Path, destination: str | Path) -> list[str]:
+    """Copy repository cards and license/notice files without copying asset payloads."""
+    source_path = Path(source)
+    destination_path = Path(destination)
+    copied: list[str] = []
+    if not source_path.exists():
+        return copied
+    candidates = [source_path] if source_path.is_file() else source_path.rglob("*")
+    for candidate in sorted(candidates):
+        if not candidate.is_file() or candidate.name.lower() not in UPSTREAM_NOTICE_NAMES:
+            continue
+        relative = candidate.relative_to(source_path) if source_path.is_dir() else Path(candidate.name)
+        target = destination_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(candidate, target)
+        copied.append(target.as_posix())
+    return copied
+
+
 def _relative_path(path: Path, root: Path | None) -> str:
     resolved = path.resolve()
     if root is not None:
@@ -193,9 +227,15 @@ def create_asset_manifest(
     )
 
     files: list[dict[str, Any]] = []
-    for source in [cuvs, jsonl, graph, *models]:
+    manifest_sources = [root] if root is not None and root.exists() else [cuvs, jsonl, graph, *models]
+    for source in manifest_sources:
         for file_path in _iter_files(source):
             rel = _relative_path(file_path, root)
+            if root is not None and file_path.resolve() in {
+                (output / "manifest.json").resolve(),
+                (output / "SHA256SUMS").resolve(),
+            }:
+                continue
             files.append(
                 {
                     "path": rel,
@@ -602,7 +642,17 @@ def copy_asset_tree(
         else:
             shutil.copy2(source, target)
         copied.append({"source": str(source), "target": str(target)})
-    return {"status": "PASSED", "destination": str(dest), "copied": copied}
+    jsonl_source = Path(jsonl_path).parent
+    copied_metadata = copy_upstream_metadata(
+        jsonl_source,
+        dest / "legal/upstream/jsonl",
+    )
+    return {
+        "status": "PASSED",
+        "destination": str(dest),
+        "copied": copied,
+        "copied_upstream_metadata": copied_metadata,
+    }
 
 
 def _cmd_manifest(args: argparse.Namespace) -> int:

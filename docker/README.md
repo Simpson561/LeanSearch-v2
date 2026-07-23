@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: MIT -->
 # LeanSearch v2 Docker Files
 
 This directory supports one unified server per GPU. One process loads one

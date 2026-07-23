@@ -1,5 +1,8 @@
 """FastAPI server for LeanSearch v2 standard mode.
 
+Modified in 2026 by Simpson561 to expose graph retrieval and deployment data.
+Original file and modifications are licensed under Apache-2.0.
+
 Run with::
 
     ./scripts/serve.sh

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # LeanSearch v2 one-GPU Docker runtime dependencies.
 # Install with:
 #   pip install -r requirements.deploy.txt --extra-index-url https://pypi.nvidia.com

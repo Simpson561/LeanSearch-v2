@@ -1,3 +1,5 @@
+<!-- Modified in 2026 by Simpson561 to add graph retrieval and deployment. -->
+<!-- Original file and modifications are licensed under Apache-2.0. -->
 # LeanSearch v2
 
 A retrieval system for Lean 4 theorem proving. The corpus is extracted from
@@ -50,7 +52,7 @@ data/                        gitignored: cuVS index, corpus workdir, etc.
 ## Installation
 
 ```bash
-git clone --recurse-submodules https://github.com/frenzymath/LeanSearch-v2
+git clone --recurse-submodules https://github.com/Simpson561/LeanSearch-v2.git
 cd LeanSearch-v2
 
 # Editable install (looser bounds from pyproject.toml):
@@ -241,12 +243,13 @@ If you use FATE-H please also cite
 
 ## License
 
-This fork preserves the upstream LeanSearch v2 Apache-2.0 license in
-`LICENSE`. The separable graph-retrieval, asset-packaging, and Docker
-deployment additions authored for this fork are also available under the MIT
-license in `LICENSE-MIT`; modifications to upstream files remain under
-Apache-2.0. See `NOTICE` and `THIRD_PARTY_NOTICES.md` for scope and asset
-attribution.
+This is a multi-license distribution. It preserves the upstream LeanSearch v2
+Apache-2.0 license in `LICENSE`. Independently authored graph-retrieval,
+asset-packaging, Docker-deployment, and related test files explicitly marked
+`SPDX-License-Identifier: MIT` are licensed under `LICENSE-MIT`; modifications
+to upstream files remain under Apache-2.0. The repository as a whole is not
+MIT-only. See `LICENSE_SCOPE.md`, `NOTICE`, and `THIRD_PARTY_NOTICES.md` for
+scope and asset attribution.
 
 `benchmark/FATE-H.jsonl` is redistributed under CC BY 4.0; see
 `benchmark/FATE-H.LICENSE`. Models, corpora, indexes, and generated graph
