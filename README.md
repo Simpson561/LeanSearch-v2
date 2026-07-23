@@ -6,6 +6,9 @@ Mathlib with [jixia](https://github.com/frenzymath/jixia) and encoded with
 sit on top of the same corpus:
 
 - **Standard mode** — single-query embedding + Qwen3-Reranker-8B pipeline.
+- **Graph mode** — standard candidates seed personalized PageRank over a
+  Jixia-derived Mathlib declaration graph before the candidate union is
+  reranked.
 - **Reasoning mode** — iterative decompose / retrieve / filter / judge loop
   driven by an LLM, targeting *global premise retrieval*.
 
@@ -118,8 +121,6 @@ machinery; the algorithm is the same.
 
 ### Serve standard mode locally
 
-The embedding model and reranker each require a dedicated GPU, so at least 2 GPUs are needed. With `paths.cuvs_db` and model paths set in `config.yaml`:
-
 ```bash
 ./scripts/serve.sh
 ```
@@ -128,7 +129,34 @@ This starts `leansearchv2.server:app` on `0.0.0.0:8000` (override with
 `HOST` / `PORT`). Endpoints: `POST /search`, `POST /search_with_profile`,
 `GET /health`. Body params for `/search`:
 `query: list[str]`, `num_results: int = 10`, `rerank: bool = True`,
-`retrieve_k: int | None = None`.
+`retrieve_k: int | None = None`. Graph augmentation is opt-in through
+`graph_augment=true` plus graph-specific knobs such as `graph_expand_m`.
+
+For Docker deployment, use one unified server per GPU rather than two full
+servers sharing one GPU. See `docs/deployment.md` for slim runtime, fat asset,
+and all-in image modes; offline cuVS/JSONL/graph asset bundling; one-click
+public asset download scripts; one-GPU device policy; and graph-mode request
+examples.
+
+The deployment default is conservative: BF16 embedding weights, reranker
+microbatches, a serialized request queue, dependency-only graph edges, and no
+semantic kNN. An 80GB CUDA GPU is recommended for the 8B embedder and 8B
+reranker in one process. Smaller GPUs require a separately validated model or
+offload configuration.
+
+Minimal deployment flow (downloads public models/corpus and uses the bundled
+graph release):
+
+```bash
+scripts/deploy/download_and_package_assets.sh --verify --package
+scripts/deploy/build_runtime_image.sh --image leansearch-graph-runtime:latest
+scripts/deploy/run_graph_container.sh \
+  --gpu 0 --port 8000 \
+  --models-dir dist/assets/downloaded/models \
+  --assets-dir dist/assets/leansearch_graph_assets_mathlib-v4.28.0-rc1 \
+  --image leansearch-graph-runtime:latest
+scripts/deploy/smoke_container.sh --url http://127.0.0.1:8000 --mode graph
+```
 
 ### Reproduce Table 1 (Search task on MathlibQR)
 
@@ -213,6 +241,14 @@ If you use FATE-H please also cite
 
 ## License
 
-Apache 2.0. See `LICENSE`. `benchmark/FATE-H.jsonl` is redistributed under
-CC BY 4.0; see `benchmark/FATE-H.LICENSE`. `external/jixia` is licensed
-separately (Apache 2.0).
+This fork preserves the upstream LeanSearch v2 Apache-2.0 license in
+`LICENSE`. The separable graph-retrieval, asset-packaging, and Docker
+deployment additions authored for this fork are also available under the MIT
+license in `LICENSE-MIT`; modifications to upstream files remain under
+Apache-2.0. See `NOTICE` and `THIRD_PARTY_NOTICES.md` for scope and asset
+attribution.
+
+`benchmark/FATE-H.jsonl` is redistributed under CC BY 4.0; see
+`benchmark/FATE-H.LICENSE`. Models, corpora, indexes, and generated graph
+artifacts retain their own source licenses and are not relicensed by the MIT
+license.

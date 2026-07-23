@@ -1,0 +1,32 @@
+services:
+  leansearch-graph:
+    build:
+      context: .
+      dockerfile: Dockerfile.assets
+      args:
+        RUNTIME_IMAGE: leansearch-graph-runtime:latest
+      additional_contexts:
+        leansearch_assets: ${LEANSEARCH_ASSETS_DIR:?Set LEANSEARCH_ASSETS_DIR to the unpacked LeanSearch asset bundle}
+    image: leansearch-graph-assets:latest
+    ports:
+      - "${LEANSEARCH_PORT:-8000}:8000"
+    environment:
+      CONFIG_PATH: /app/configs/deploy.assets_in_image.yaml
+      NUM_GPUS: "1"
+      DEVICE_POLICY: single_gpu
+      EMBEDDING_DTYPE: bfloat16
+      MAX_RERANK_BATCH_SIZE: "${LEANSEARCH_MAX_RERANK_BATCH_SIZE:-8}"
+      MAX_CONCURRENT_REQUESTS: "1"
+      REQUEST_QUEUE_ENABLED: "true"
+      RERANKER_REQUIRED: "true"
+      HOST: 0.0.0.0
+      PORT: "8000"
+    volumes:
+      - ${LEANSEARCH_MODELS_DIR:?Set LEANSEARCH_MODELS_DIR to the directory containing both Qwen models}:/models:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${LEANSEARCH_GPU:-0}"]
+              capabilities: [gpu]

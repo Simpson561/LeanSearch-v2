@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+ARG ASSET_IMAGE=leansearch-graph-assets:latest
+
+# The caller supplies a directory containing Qwen3-Embedding-8B and
+# Qwen3-Reranker-8B with:
+#   docker buildx build --build-context leansearch_models=/path/to/models ...
+FROM leansearch_models AS leansearch_model_payload
+
+FROM ${ASSET_IMAGE}
+
+LABEL leansearch.warning="This all-in image bakes Qwen model weights into the image and should only be built explicitly for fully offline deployments."
+
+ENV CONFIG_PATH=/app/configs/deploy.assets_in_image.yaml
+
+COPY --from=leansearch_model_payload / /models
+
+RUN python3 /app/docker/validate_assets.py --asset-root /opt/leansearch/assets --models-root /models --include-models

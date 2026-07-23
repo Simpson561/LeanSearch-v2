@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+ARG RUNTIME_IMAGE=leansearch-graph-runtime:latest
+
+# The caller supplies a canonical asset-bundle directory with:
+#   docker buildx build --build-context leansearch_assets=/path/to/assets ...
+FROM leansearch_assets AS leansearch_asset_payload
+
+FROM ${RUNTIME_IMAGE}
+
+ENV CONFIG_PATH=/app/configs/deploy.assets_in_image.yaml
+
+# Assets are copied from a named BuildKit context, never from the repository
+# context. This prevents unrelated research artifacts from entering the image.
+COPY --from=leansearch_asset_payload / /opt/leansearch/assets
+
+RUN python3 /app/docker/validate_assets.py --asset-root /opt/leansearch/assets

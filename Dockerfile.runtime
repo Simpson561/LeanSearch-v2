@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+
+LABEL org.opencontainers.image.licenses="Apache-2.0 AND MIT"
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HOST=0.0.0.0 \
+    PORT=8000 \
+    CONFIG_PATH=/app/configs/deploy.mounted_assets.yaml \
+    NUM_GPUS=1 \
+    DEVICE_POLICY=single_gpu \
+    EMBEDDING_DTYPE=bfloat16 \
+    MAX_RERANK_BATCH_SIZE=8 \
+    MAX_CONCURRENT_REQUESTS=1 \
+    REQUEST_QUEUE_ENABLED=true \
+    RERANKER_REQUIRED=true
+
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        python3-venv \
+        curl \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml requirements.deploy.txt constraints.deploy.txt README.md \
+    LICENSE LICENSE-MIT NOTICE THIRD_PARTY_NOTICES.md /app/
+COPY src /app/src
+COPY configs /app/configs
+COPY docker /app/docker
+COPY scripts/assets /app/scripts/assets
+COPY scripts/deploy /app/scripts/deploy
+
+RUN python3 -m pip install --break-system-packages \
+        --constraint constraints.deploy.txt \
+        --requirement requirements.deploy.txt \
+        --extra-index-url https://pypi.nvidia.com \
+    && python3 -m pip install --break-system-packages --no-deps . \
+    && python3 -m pip check
+
+RUN chmod +x /app/docker/entrypoint.sh /app/docker/healthcheck.py /app/docker/validate_assets.py \
+    && find /app/scripts/assets /app/scripts/deploy -type f -name '*.sh' -exec chmod +x {} \;
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=10s --retries=3 CMD python3 /app/docker/healthcheck.py --url http://127.0.0.1:${PORT}/health
+
+ENTRYPOINT ["/app/docker/entrypoint.sh"]
