@@ -1,0 +1,42 @@
+# Co-premise single-variable ablation over dep-only (reverse disabled).
+
+paths:
+  cuvs_db: /data2/Simpson/lean_graph_search/LeanSearch-v2/data/cuvs/mathlib-v4.28.0-rc1
+
+models:
+  embedder: /data2/Simpson/models/Qwen3-Embedding-8B
+  reranker: /data2/Simpson/models/Qwen3-Reranker-8B
+
+serve:
+  num_gpus: 2
+  gpu_memory_utilization: 0.9
+  device_policy: multi_gpu
+  max_rerank_batch_size: 8
+  max_concurrent_requests: 2
+  request_queue_enabled: true
+  embedding_dtype: bfloat16
+
+graph:
+  graph_augment: false
+  artifact_dir: /data2/Simpson/lean_graph_search/LeanSearch-v2/artifacts/graph_standard_real/jixia_merged_graph_dep_only_copremise005
+  graph_edge_profile: dep_only_copremise005
+  initial_top_n: 50
+  graph_expand_m: 200
+  final_top_k: 100
+  restart_probability: 0.15
+  max_iterations: 50
+  tolerance: 1.0e-6
+  rerank_graph_union: true
+  reranker_required: true
+  rank_fusion: qwen_ppr_zscore
+  ppr_zscore_weight: 0.005
+  enable_co_premise_edges: true
+  co_premise_max_refs_per_source: 64
+  co_premise_max_ref_frequency: 512
+  co_premise_theorem_like_only: true
+  edge_weights:
+    dep: 1.0
+    rev_dep: 0.0
+    same_module: 0.0
+    semantic_knn: 0.0
+    co_premise: 0.05

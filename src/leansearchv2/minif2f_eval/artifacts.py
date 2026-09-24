@@ -151,6 +151,83 @@ class AtomicArtifactStore:
                 raise
         return target
 
+    def write_json_exclusive(self, relative_path: str | Path, payload: Any) -> Path:
+        """Atomically publish JSON only when the target does not yet exist.
+
+        The temporary file is fully written and synced before ``link`` makes
+        the target visible.  Unlike ``write_json``, the link operation is an
+        atomic no-replace commit: concurrent publishers cannot overwrite an
+        already visible terminal marker.
+        """
+
+        target = self._path(relative_path)
+        serialized = json.dumps(
+            _jsonable(payload),
+            ensure_ascii=False,
+            sort_keys=True,
+            indent=2,
+            allow_nan=False,
+        ) + "\n"
+        with _file_lock(self._lock_path):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=target.parent,
+                    prefix=f".{target.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    temporary_path = Path(handle.name)
+                    handle.write(serialized)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                # Hard-link creation is atomic and fails with FileExistsError
+                # rather than replacing a competing publisher's target.
+                os.link(temporary_path, target)
+                temporary_path.unlink()
+                temporary_path = None
+                _fsync_directory(target.parent)
+            except BaseException:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
+                raise
+        return target
+
+    def write_bytes(self, relative_path: str | Path, payload: bytes) -> Path:
+        """Atomically replace an artifact with exact bytes."""
+
+        target = self._path(relative_path)
+        with _file_lock(self._lock_path):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=target.parent,
+                    prefix=f".{target.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    temporary_path = Path(handle.name)
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary_path, target)
+                _fsync_directory(target.parent)
+            except BaseException:
+                if temporary_path is not None:
+                    temporary_path.unlink(missing_ok=True)
+                raise
+        return target
+
+    def read_bytes(self, relative_path: str | Path) -> bytes:
+        target = self._path(relative_path)
+        with _file_lock(self._lock_path):
+            return target.read_bytes()
+
     def read_json(self, relative_path: str | Path) -> Any:
         target = self._path(relative_path)
         with _file_lock(self._lock_path):
@@ -159,7 +236,19 @@ class AtomicArtifactStore:
 
 
 class TrajectoryStore:
-    """Locked append-only JSONL with exact-key idempotent resume semantics."""
+    """Locked append-only JSONL with resumable infrastructure-error replacement.
+
+    A completed key is immutable.  An infrastructure-error record may be
+    followed by another record for the same key; readers retain the latest
+    such record.  This preserves every failed execution attempt while allowing
+    a later resume to recover from transient service failures.
+    """
+
+    @staticmethod
+    def _replacement_allowed(
+        existing: Mapping[str, Any], payload: Mapping[str, Any]
+    ) -> bool:
+        return existing.get("status") == "infrastructure_error"
 
     def __init__(self, path: str | Path, config_hash: str) -> None:
         self.path = Path(path)
@@ -251,10 +340,12 @@ class TrajectoryStore:
             if existing is None:
                 existing = self._records.get(key)
             if existing is not None and _canonical_json(existing) != _canonical_json(payload):
-                raise ArtifactCorruptionError(
-                    f"conflicting duplicate trajectory key {key!r} at line {line_count}"
-                )
-            if existing is None:
+                if not self._replacement_allowed(existing, payload):
+                    raise ArtifactCorruptionError(
+                        f"conflicting duplicate trajectory key {key!r} at line {line_count}"
+                    )
+                delta[key] = payload
+            elif existing is None:
                 delta[key] = payload
         self._records.update(delta)
         self._line_count = line_count
@@ -281,9 +372,10 @@ class TrajectoryStore:
             if existing is not None:
                 if _canonical_json(existing) == serialized:
                     return False
-                raise TrajectoryConflictError(
-                    f"trajectory key {key!r} already exists with a different payload"
-                )
+                if not self._replacement_allowed(existing, payload):
+                    raise TrajectoryConflictError(
+                        f"trajectory key {key!r} already exists with a different payload"
+                    )
 
             file_was_missing = not self.path.exists()
             encoded = (serialized + "\n").encode("utf-8")

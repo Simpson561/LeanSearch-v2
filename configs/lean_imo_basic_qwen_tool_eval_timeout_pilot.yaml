@@ -1,0 +1,69 @@
+model:
+  backend: vllm
+  backend_version: 0.19.1
+  base_url: http://127.0.0.1:18001
+  served_model_name: Qwen/Qwen3.6-27B
+  local_path: /data2/Simpson/models/Qwen3.6-27B
+  revision: 6a9e13bd6fc8f0983b9b99948120bc37f49c13e9
+  cuda_visible_devices: "2,3"
+  tensor_parallel_size: 2
+  dtype: bfloat16
+  gpu_memory_utilization: 0.88
+  max_model_len: 262144
+  max_concurrency: 16
+  vllm_max_num_seqs: 8
+  vllm_max_num_batched_tokens: 32768
+  timeout_s: 1200
+  operation_retries: 2
+  tool_choice: required
+  chat_template_kwargs:
+    enable_thinking: false
+
+retrieval:
+  base_url: http://127.0.0.1:18002
+  cuda_visible_devices: "6,7"
+  embedding_model_path: /data2/Simpson/models/Qwen3-Embedding-8B
+  reranker_model_path: /data2/Simpson/models/Qwen3-Reranker-8B
+  embedding_dtype: bfloat16
+  max_rerank_batch_size: 8
+  max_concurrent_requests: 1
+  reranker_required: true
+  cuvs_db: /data2/Simpson/lean_graph_search/LeanSearch-v2/data/cuvs/mathlib-v4.28.0-rc1
+  graph_artifact: artifacts/graph_standard_real/jixia_merged_graph_dep_only
+  graph_edge_profile: dep_only
+  candidate_top_k_before_rerank: 50
+  graph_expand_m: 200
+  graph_final_top_k: 100
+  rank_fusion: qwen_ppr_zscore
+  semantic_knn: false
+  timeout_s: 300
+  operation_retries: 2
+
+compiler:
+  backend: exact_direct_lean_iterative
+  project_dir: /data2/Simpson/lean_graph_search/LeanSearch-v2/external/Mathlib4
+  lake_path: /home/simpson561/.elan/bin/lake
+  lean_version: v4.28.0-rc1
+  max_output_bytes: 1048576
+  operation_retries: 1
+  use_os_sandbox: false
+
+prompt_template: lean_imo_basic_qwen_native_tools_v3_required_concise
+max_query_calls_per_attempt: null
+max_compiler_calls_per_attempt: null
+stagnation_repeat_limit: 3
+query_top_k: 50
+compiler_timeout_s: 60
+attempt_timeout_s: 1200
+temperature: 0.6
+top_p: 0.95
+max_tokens: 16384
+sampling_top_k: 20
+base_seed: 20260723
+infrastructure_retries: 0
+bootstrap_resamples: 10000
+bootstrap_seed: 20260723
+systems:
+  - compiler_only
+  - compiler_plus_standard_query
+  - compiler_plus_graph_query

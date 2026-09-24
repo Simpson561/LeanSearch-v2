@@ -1,0 +1,26 @@
+# FATE-H full-100 rerun with proof-integrity-hardened prompts and validation.
+# Authentication uses Google Cloud ADC; no credentials are stored here.
+
+retriever:
+  url: http://127.0.0.1:18002
+  timeout_s: 600
+
+llm:
+  sonnet_vertex:
+    provider: anthropic_vertex
+    project_id: brcl-cstm-r-seas-cs-alpha
+    region: global
+    model: claude-sonnet-4-5@20250929
+    temperature: 0.0
+    max_tokens: 32768
+    timeout_s: 600
+    max_retries: 3
+
+prove:
+  reflection_rounds: 8
+  parallelism: 4
+  strict_integrity: true
+  prover_max_retries: 3
+  verifier_max_retries: 3
+  prover_llm: sonnet_vertex
+  query_llm: sonnet_vertex

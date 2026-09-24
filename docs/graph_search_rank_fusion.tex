@@ -1,0 +1,559 @@
+\documentclass[UTF8,11pt,a4paper]{ctexart}
+
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs,longtable,array,tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{listings}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  urlcolor=blue!55!black
+}
+\setlist{leftmargin=2em,itemsep=0.25em,topsep=0.4em}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0.25em}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\Top}{\operatorname{Top}}
+
+\lstdefinestyle{pseudo}{
+  basicstyle=\ttfamily\small,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  rulecolor=\color{black!25},
+  backgroundcolor=\color{black!2},
+  breaklines=true,
+  showstringspaces=false
+}
+
+\title{LeanSearch-v2 当前 Graph Search 与 Rank Fusion Score 流程\\
+\large 以 LEAN-IMO Basic-10 pass@32 冻结配置为准}
+\author{实现审查文档}
+\date{2026 年 7 月 28 日}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文严格描述当前仓库实现和正在使用的 LEAN-IMO Basic-10 pass@32
+冻结配置，而不是一个理想化的 graph retrieval 算法。实际 graph 路径依次执行：
+query 校验与 embedding prompt 包装、Qwen3-Embedding-8B 编码和 L2
+归一化、cuVS CAGRA top-50、第一次 Qwen3-Reranker-8B、以 reranker
+分数构造 personalized PageRank（PPR）种子、PPR top-200 与原 top-50
+去重合并、按 min--max 融合和度惩罚初筛到 top-100、对这最多 100 个
+候选全部进行第二次 rerank，最后按
+\[
+  \code{fusion_score}_i=q_i+0.005\,z_i^{\mathrm{PPR}}
+\]
+排序。本文特别澄清：不在原 top-50、但进入初筛 top-100 的 graph-only
+节点也会得到真实计算的第二阶段 reranker 分数 $q_i$；它们的 $q_i$ 不会
+被设为 0。只有未进入 top-100 的节点根本不参与第二次 rerank 和最终
+fusion。
+\end{abstract}
+
+\tableofcontents
+
+\section{审查范围与权威配置}
+
+本文对应的冻结实验目录为
+\begin{quote}\small
+\path{artifacts/lean_imo_basic10_qwen_tool_eval_pass32_fusionz005_bt32768_none_compact_timeout9112p5_mc7_modelretrydeadline_20260727/}
+\end{quote}
+其中 \path{frozen_test_config.json} 的 SHA-256 为
+\code{52171f6cc36749452391c7c48af11f40d1c25f770c0d7a66df2d2a07ee8df4dc}。
+冻结 stage 为 \code{basic10_pass32}，问题数为 10，每题每个系统最多 32
+条轨迹。检索服务运行配置是
+\path{configs/lean_imo_basic_retrieval_runtime.yaml}，其 SHA-256 为
+\code{cf9cc05b6a8936c74acce6778c24ae45802022a65139572045265c0d92b30a56}。
+
+与本文算法直接相关的当前值如下：
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+项目 & 当前值 & 来源 \\
+\midrule
+embedding model & Qwen3-Embedding-8B & runtime YAML 第 5 行 \\
+reranker model & Qwen3-Reranker-8B & runtime YAML 第 6 行 \\
+cuVS 候选数 & 50 & frozen protocol / query tool \\
+PPR seed 上限 & 50 & \code{initial_top_n} \\
+PPR 扩展数 & 200 & \code{graph_expand_m} \\
+union 初筛上限 & 100 & \code{final_top_k} \\
+restart probability & 0.15 & runtime YAML 第 24 行 \\
+PPR 最大迭代 & 50 & runtime YAML 第 25 行 \\
+PPR L1 tolerance & $10^{-6}$ & runtime YAML 第 26 行 \\
+rank fusion & \code{qwen_ppr_zscore} & runtime YAML 第 29 行 \\
+PPR z-score 权重 & 0.005 & runtime YAML 第 30 行 \\
+最终暴露给模型的结果数 & 50 & eval YAML 的 \code{query_top_k} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+runtime YAML 没有显式覆盖候选初筛系数，因此使用
+\code{GraphConfig} 的实现默认值
+\[
+  \alpha=1,\qquad \beta=1,\qquad \gamma=0.05,
+\]
+并且 \code{preserve_standard_top_k=0}、
+\code{graph_only_slots_after_preserved=0}。来源是
+\path{src/leansearchv2/graph/config.py} 的 \code{GraphConfig}（第 39--85 行）。
+
+\section{端到端数据流概览}
+
+对一次 graph query，当前实现的数据流可以概括为
+\[
+\begin{aligned}
+\text{原始 query}
+&\longrightarrow \text{embedding prompt + Qwen embedding + L2}\notag\\
+&\longrightarrow \text{cuVS top-50}\notag\\
+&\longrightarrow \text{第一次 Qwen rerank }q_i^{(1)}\notag\\
+&\longrightarrow \text{PPR seeds + 全图 PPR }p_i\notag\\
+&\longrightarrow \bigl(\text{standard top-50}\cup\text{PPR top-200}\bigr)\notag\\
+&\longrightarrow \text{combined score 初筛 top-100}\notag\\
+&\longrightarrow \text{第二次 Qwen rerank }q_i^{(2)}\notag\\
+&\longrightarrow q_i^{(2)}+0.005\,z(p_i)\notag\\
+&\longrightarrow \text{fusion 排序 top-100，再向模型返回 top-50}.
+\end{aligned}
+\]
+
+这条链中存在四种不同分数，不能混用：
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{3.2cm}p{10.2cm}}
+\toprule
+分数 & 含义和用途 \\
+\midrule
+\endhead
+$q_i^{(1)}$ / \code{standard_score} & 第一次 reranker 分数；给 PPR seeds 加权，并参与 union 的初筛分数。 \\
+$p_i$ / \code{graph_score} & PPR 原始概率；参与初筛 min--max 项和最终 z-score 项。 \\
+\code{combined_score} & 只用于把去重 union 裁到最多 100 个节点；不直接进入最终 fusion。 \\
+$q_i^{(2)}$ / \code{graph_rerank_score} & 第二次 reranker 对初筛后每个候选实际计算的分数；是最终 fusion 的主项。 \\
+\code{fusion_score} & $q_i^{(2)}+0.005z_i$；用于最终结果排序。 \\
+\bottomrule
+\end{longtable}
+
+\section{query 在进入 embedding 前的实际处理}
+
+\subsection{工具层只校验，不改写 query}
+
+模型通过 \code{search_mathlib} 工具提交字符串字段 \code{query}。
+\path{src/leansearchv2/minif2f_eval/retrieval.py} 的
+\code{LeanSearchQueryTool.search}（第 149--185 行）首先检查
+\code{type(query) is str} 且 \code{query.strip()} 非空。这里的
+\code{strip()} 只用于判空，返回值没有赋回 query。因此合法 query 会以原字符串
+（包括原大小写和首尾空白）继续传递。
+
+\code{StandardClient.search_batch} 把它原样放进 JSON 数组字段
+\code{"query": queries}；FastAPI \code{/search} 再逐条原样传给
+\code{RetrievalPipeline.search}。相关代码分别位于
+\path{src/leansearchv2/standard_client.py} 第 73--106 行和
+\path{src/leansearchv2/server.py} 第 148--180 行。当前路径中没有：
+\begin{itemize}
+  \item lower-case 转换；
+  \item Lean 语法解析或定理名抽取；
+  \item 同义词扩写；
+  \item query 去重、stem、正则清洗；
+  \item 把 \code{strip()} 后的字符串替换原 query。
+\end{itemize}
+
+\subsection{embedding prompt 包装与向量归一化}
+
+在 \path{src/leansearchv2/pipeline.py} 的
+\code{RetrievalPipeline.search} 第 425--428 行，原 query $x$ 被包装为
+\begin{quote}\small
+\code{Instruction: <INSTRUCTION>. Query: <x>}
+\end{quote}
+其中 \code{INSTRUCTION} 是同文件第 69--75 行定义的 Mathlib 检索指令。
+随后执行
+\[
+  e=\operatorname{Encode}_{\text{Qwen3-Embedding-8B}}(\text{wrapped query}),
+  \qquad
+  \bar e=\frac{e}{\lVert e\rVert_2},
+\]
+并把归一化结果转换成 \code{float32}。因此“进入 embedding 前处理”的
+准确答案是：\textbf{有固定 instruction 包装；没有内容清洗或语义重写；
+embedding 后有 L2 归一化和 float32 转换。}
+
+reranker 使用的是另一种 pair 模板，并且其中的 \code{<Query>} 仍是原始
+query，而不是上面的 embedding wrapper：
+\begin{verbatim}
+<Instruct>: <INSTRUCTION>
+<Query>: <x>
+<Document>: <doc>
+\end{verbatim}
+见 \path{src/leansearchv2/pipeline.py} 的 \code{_format_pair}（第 269--270 行）。
+
+\section{cuVS CAGRA top-50 与第一次 reranker}
+
+当前 graph 工具请求显式传入 \code{retrieve_k=50}、
+\code{graph_initial_top_n=50}、\code{graph_expand_m=200} 和
+\code{graph_final_top_k=100}，见
+\path{src/leansearchv2/minif2f_eval/retrieval.py} 第 173--185 行。
+pipeline 还执行
+\[
+  \code{retrieve_k}\leftarrow
+  \max(\code{retrieve_k},\code{initial_top_n}),
+\]
+所以本配置仍为 50。\code{_search_cuvs} 把 query embedding 搬到 GPU
+并调用 \code{cagra.search(..., k=50)}；返回索引为 $-1$ 的项目被丢弃。
+cuVS 搜索参数为 \code{itopk_size=1024}、\code{search_width=4}、
+\code{max_iterations=64}，见 \path{src/leansearchv2/pipeline.py}
+第 156--168、262--267、431--446 行。
+
+记有效的向量候选集合为 $R$，正常情况下 $|R|=50$。对每个候选文档
+$d_i$，第一次 reranker 计算 yes/no 二元概率：
+\begin{equation}
+  q_i^{(1)}=
+  \frac{\exp(\ell_{i,\mathrm{yes}})}
+       {\exp(\ell_{i,\mathrm{no}})+\exp(\ell_{i,\mathrm{yes}})}.
+  \label{eq:first-rerank}
+\end{equation}
+实现直接读取最后一个位置的完整词表 logits 中 \code{yes} 和 \code{no}
+两列，然后做二元 log-softmax；并非解析生成字符串。见
+\path{src/leansearchv2/pipeline.py} 的 \code{_compute_scores}
+（第 294--308 行）。$R$ 按 $q_i^{(1)}$ 降序稳定排序。
+
+当前 \code{reranker_required=true}。因此 reranker 不可用、OOM 或模型错误
+会向上抛出异常，不会以 fallback score 静默产出正常评测结果；见
+\code{_rerank} 第 563--643 行。
+
+\section{用第一次 reranker 分数构造 PPR seeds}
+
+\path{src/leansearchv2/graph/augment.py} 的
+\code{_seed_distribution}（第 35--41 行）取 rerank 后最多前 50 个 standard
+候选。设其排序名次为 $\operatorname{rank}(i)$，归一化前的 seed 权重为
+\begin{equation}
+  w_i=
+  \begin{cases}
+    q_i^{(1)}, & \text{若 seed 集内至少有一个正分数且 }q_i^{(1)}>0,\\
+    1/\operatorname{rank}(i), & \text{否则。}
+  \end{cases}
+  \label{eq:seed-raw}
+\end{equation}
+然后 \path{src/leansearchv2/graph/ppr.py} 的 \code{_seed_vector}
+（第 11--19 行）仅保留有效节点上的正权重并归一化：
+\begin{equation}
+  s_i=\frac{w_i}{\sum_{j\in S}w_j}\quad (i\in S),
+  \qquad s_i=0\quad(i\notin S).
+  \label{eq:seed}
+\end{equation}
+正常 softmax 路径中 $q_i^{(1)}>0$，所以通常就是
+$s_i=q_i^{(1)}/\sum_jq_j^{(1)}$。式~\eqref{eq:seed-raw} 同时记录了
+源码对零分或异常边界的精确 fallback 规则。
+
+\section{当前图与 PPR 的实际递推}
+
+\subsection{图的方向和当前边类型}
+
+当前 artifact 是
+\path{artifacts/graph_standard_real/jixia_merged_graph_dep_only}。
+它的 \path{edge_stats.json} 记录 310,579 个声明节点和 4,528,330 条
+有向 dependency 边，其中 4,202,635 条来自 \code{typeReferences}，
+325,695 条来自 \code{valueReferences}。边权配置为
+\[
+  w_{\mathrm{dep}}=1,qquad
+  w_{\mathrm{rev\_dep}}=w_{\mathrm{same\_module}}
+  =w_{\mathrm{semantic\_knn}}=w_{\mathrm{co\_premise}}=0.
+\]
+因此这里只沿结构化依赖边传播；没有反向依赖、同模块、semantic kNN
+或 co-premise 边。\path{src/leansearchv2/graph/artifact.py} 的图构建逻辑
+（\code{build_graph_artifact}）把边方向定义为
+\[
+  \text{source declaration}\longrightarrow
+  \text{declaration referenced by source}.
+\]
+
+\subsection{行随机转移矩阵与 dangling nodes}
+
+若正边权为 $a_{uv}>0$，转移矩阵按 source 行归一化：
+\begin{equation}
+  P_{uv}=\frac{a_{uv}}{\sum_{v'}a_{uv'}}.
+  \label{eq:transition}
+\end{equation}
+没有任何正权重出边的节点构成 dangling 集合 $D$。artifact 加载后提供
+sparse CSR transition matrix 和 dangling mask，因此当前运行优先调用
+\code{personalized_pagerank_sparse}；见
+\path{src/leansearchv2/graph/augment.py} 第 76--93 行，以及
+\path{src/leansearchv2/graph/ppr.py} 第 63--139 行。
+
+\subsection{带 dangling 质量回注的 PPR}
+
+实现使用行向量，并初始化
+\[
+  p^{(0)}=s.
+\]
+记 restart probability 为 $r=0.15$，第 $t$ 轮 dangling mass 为
+\[
+  m_D^{(t)}=\sum_{u\in D}p_u^{(t)}.
+\]
+实际更新是
+\begin{equation}
+  \widetilde p^{(t+1)}
+  =r s+(1-r)p^{(t)}P+(1-r)m_D^{(t)}s.
+  \label{eq:ppr-update}
+\end{equation}
+也就是
+\[
+  \widetilde p^{(t+1)}
+  =0.15s+0.85p^{(t)}P+0.85m_D^{(t)}s.
+\]
+注意 dangling 质量不是均匀撒向全图，而是按同一个 query-personalized
+seed 分布 $s$ 回注。随后，只要总质量为正，代码还显式执行
+\begin{equation}
+  p^{(t+1)}=
+  \frac{\widetilde p^{(t+1)}}{\sum_v\widetilde p_v^{(t+1)}}.
+  \label{eq:ppr-normalize}
+\end{equation}
+
+停止条件是
+\begin{equation}
+  \lVert p^{(t+1)}-p^{(t)}\rVert_1\le10^{-6},
+  \label{eq:ppr-stop}
+\end{equation}
+否则最多执行 50 轮并返回最后的向量。实现位于
+\path{src/leansearchv2/graph/ppr.py} 的
+\code{personalized_pagerank_sparse}（第 110--139 行）。邻接表版本
+\code{personalized_pagerank} 使用数学等价的递推，是 sparse 数据缺失时的
+备用路径。
+
+\section{PPR top-200、候选并集与 top-100 初筛}
+
+\subsection{PPR top-200 与去重 union}
+
+\code{top_ppr_nodes} 只保留 $p_i>0$ 的节点，按 $(-p_i,i)$ 排序并取前
+200：
+\begin{equation}
+  G_{200}=\Top_{200}\{(i,p_i):p_i>0\}.
+\end{equation}
+相同 PPR 分数时节点 index 较小者优先。调用时传入
+\code{exclude=set()}，所以 PPR top-200 可以再次包含原 standard seeds；
+随后通过 \code{candidate_map} 去重：
+\begin{equation}
+  U=R\cup G_{200},\qquad |U|\le 50+200=250.
+\end{equation}
+
+对原 top-50，每个节点保存第一次 reranker 分数 $q_i^{(1)}$ 和 PPR
+分数 $p_i$。只由 PPR 引入的 graph-only 节点在这个\textbf{初筛阶段}
+令 \code{standard_score=0}，但仍保存真实 $p_i$。相关代码是
+\path{src/leansearchv2/graph/augment.py} 第 95--122 行。
+
+\subsection{union 内 min--max 与 combined score}
+
+对 union $U$，分别对第一次 reranker 列和 PPR 列做 min--max：
+\begin{equation}
+  \widehat q_i=
+  \frac{q_i^{(1)}-q_{\min}}{q_{\max}-q_{\min}},
+  \qquad
+  \widehat p_i=
+  \frac{p_i-p_{\min}}{p_{\max}-p_{\min}}.
+  \label{eq:minmax}
+\end{equation}
+若某一列被 \code{math.isclose(lo,hi)} 判为常数列，代码对正值返回 1，
+对非正值返回 0，而不是做除零；见 \code{augment.py::_normalize}
+第 25--32 行。
+
+令节点总度数
+\[
+  d_i=d_i^{\mathrm{in}}+d_i^{\mathrm{out}}.
+\]
+候选初筛分数是
+\begin{equation}
+  c_i
+  =\alpha\widehat q_i+\beta\widehat p_i
+   -\gamma\log(1+d_i).
+  \label{eq:combined-general}
+\end{equation}
+代入当前默认值可得
+\begin{equation}
+  \boxed{
+  \code{combined_score}_i
+  =\widehat q_i+\widehat p_i-0.05\log(1+d_i)
+  }.
+  \label{eq:combined-current}
+\end{equation}
+
+候选按以下键排序：
+\[
+  \bigl(-c_i,\ \mathbf 1[\code{seed_source}_i=\code{graph_only}],\ i\bigr).
+\]
+即先按 $c_i$ 降序；完全同分时优先非 graph-only；仍同分则 index 小者
+优先。当前没有强制保留 standard 候选，也没有预留 graph-only 槽位，故
+直接取
+\begin{equation}
+  C=\Top_{100}^{c}(U),\qquad |C|\le100.
+  \label{eq:cut100}
+\end{equation}
+见 \path{src/leansearchv2/graph/augment.py} 第 124--160 行。
+
+\code{combined_score} 到这里就完成了使命：它只决定哪些节点能进入第二次
+reranker，不会直接加进最终 \code{fusion_score}。
+
+\section{第二次 reranker：top-100 中每个节点都有自己的 $q_i$}
+
+pipeline 对 $C$ 中\textbf{全部}候选重新构造 query--document pair：
+\begin{equation}
+  \code{graph_pairs}
+  =\{\code{_format_pair}(x,\code{texts}[i]):i\in C\},
+\end{equation}
+并再次调用同一个 Qwen3-Reranker-8B：
+\begin{equation}
+  q_i^{(2)}=
+  \frac{\exp(\ell^{(2)}_{i,\mathrm{yes}})}
+       {\exp(\ell^{(2)}_{i,\mathrm{no}})+
+        \exp(\ell^{(2)}_{i,\mathrm{yes}})},
+  \qquad i\in C.
+  \label{eq:second-rerank}
+\end{equation}
+见 \path{src/leansearchv2/pipeline.py} 第 501--517 行。
+
+因此应严格区分：
+\begin{itemize}
+  \item 原 top-50 且进入 $C$ 的节点：重新计算 $q_i^{(2)}$，不是简单复用
+        第一次分数；
+  \item 原来不在 top-50、由 PPR 引入且进入 $C$ 的 graph-only 节点：
+        同样实际计算 $q_i^{(2)}$；
+  \item union 中初筛后落在 top-100 之外的节点：不运行第二次 reranker，
+        不参与最终 fusion，因此说“它的最终 $q_i$ 为 0”并不准确；更准确的
+        表述是“该阶段没有为它定义或计算 $q_i^{(2)}$”。
+\end{itemize}
+
+代码把第二次 \code{_rerank} 返回的数组逐候选写入 row 的
+\code{qwen_score}（随后作为 metadata 的 \code{graph_rerank_score}）。
+虽然 \code{apply_qwen_ppr_zscore_fusion} 对缺失字段保留了
+\code{or 0.0} 的防御式回退，当前 \code{reranker_required=true} 意味着
+reranker 失败会报错，不会把一批 graph-only 候选静默记成零分。
+
+\section{PPR z-score fusion 与最终排序}
+
+\subsection{z-score 的集合与定义}
+
+z-score 在初筛后的集合 $C$ 上计算，而不是全图、PPR top-200 或裁剪前
+union 上计算。令 $m=|C|$，则
+\begin{equation}
+  \mu_p=\frac1m\sum_{j\in C}p_j,
+  \qquad
+  \sigma_p=\sqrt{\frac1m\sum_{j\in C}(p_j-\mu_p)^2}.
+  \label{eq:ppr-stats}
+\end{equation}
+NumPy \code{std} 默认 \code{ddof=0}，所以这是 population standard
+deviation。每个候选的 PPR z-score 是
+\begin{equation}
+  z_i=
+  \begin{cases}
+    0, & \sigma_p\le0,\\[1mm]
+    \dfrac{p_i-\mu_p}{\sigma_p}, & \sigma_p>0.
+  \end{cases}
+  \label{eq:ppr-z}
+\end{equation}
+实现见 \path{src/leansearchv2/pipeline.py} 的 \code{_zscore}
+第 38--45 行。
+
+\subsection{最终 fusion 公式}
+
+当前模式是 \code{qwen_ppr_zscore}，权重为 $\lambda=0.005$，因此
+\begin{equation}
+  \boxed{
+  F_i=q_i^{(2)}+0.005\,z_i
+  }
+  \label{eq:fusion}
+\end{equation}
+对应 \code{fusion_score}。这不是
+\code{combined_score}+0.005z_i，也不是第一次 reranker 分数与 PPR 的
+加权和。\code{combined_score} 已在 top-100 初筛完成后退出最终打分。
+
+最终排序键为
+\begin{equation}
+  (-F_i,\ \code{_position}_i),
+  \label{eq:final-sort}
+\end{equation}
+其中 \code{_position} 是第二次 rerank 前的 combined 排名位置，所以 fusion
+完全同分时保留初筛顺序。实现见
+\path{src/leansearchv2/pipeline.py} 的
+\code{apply_qwen_ppr_zscore_fusion}（第 48--65 行）和 graph 分支
+（第 519--534 行）。pipeline 最多返回 100 个排好序的节点；
+\path{src/leansearchv2/minif2f_eval/retrieval.py} 第 204 行再取前
+\code{query_top_k=50} 返回评测模型。
+
+\section{完整伪代码}
+
+\begin{lstlisting}[style=pseudo]
+Input:
+  raw query x
+  dep-only graph transition P and dangling mask D
+  retrieve_k = 50, seed_top_n = 50
+  graph_expand_m = 200, graph_final_top_k = 100
+  r = 0.15, max_iter = 50, tol = 1e-6
+  alpha = 1, beta = 1, gamma = 0.05, lambda = 0.005
+
+1. Validate that x is a non-empty string via x.strip(); do not rewrite x.
+2. x_emb <- "Instruction: <fixed instruction>. Query: " + x
+3. e <- float32(L2Normalize(Qwen3Embedding8B(x_emb)))
+4. R <- cuVS_CAGRA(e, k=50), dropping index -1
+
+5. q1 <- Qwen3Reranker8B(x, docs(R))
+6. R <- stable sort R by q1 descending
+7. s <- normalize(seed weights from first min(50, |R|) rows)
+
+8. p <- s
+9. repeat at most 50 iterations:
+     dangling_mass <- sum(p[u] for u in D)
+     p_next <- 0.15*s + 0.85*(p @ P) + 0.85*dangling_mass*s
+     p_next <- p_next / sum(p_next)
+     stop if L1(p_next - p) <= 1e-6
+     p <- p_next
+
+10. G <- top 200 nodes among p[i] > 0, ordered by (-p[i], i)
+11. U <- deduplicated union(R, G)
+    q1[i] <- 0 only for graph-only nodes at this pruning stage
+12. qhat <- minmax(q1 over U); phat <- minmax(p over U)
+13. combined[i] <- qhat[i] + phat[i]
+                     - 0.05*log(1 + indegree[i] + outdegree[i])
+14. C <- first 100 after sorting by
+        (-combined, is_graph_only, node_index)
+
+15. q2[i] <- Qwen3Reranker8B(x, doc[i]) for every i in C
+16. mu <- mean(p[i] for i in C)
+17. sigma <- population_std(p[i] for i in C)
+18. z[i] <- 0 if sigma <= 0 else (p[i] - mu) / sigma
+19. fusion[i] <- q2[i] + 0.005*z[i]
+20. C <- sort C by (-fusion[i], pre_fusion_position[i])
+21. pipeline returns up to 100; evaluation tool exposes first 50
+\end{lstlisting}
+
+\section{实现索引与结论}
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{5.7cm}p{7.7cm}}
+\toprule
+源码或配置 & 负责内容 \\
+\midrule
+\endhead
+\path{configs/lean_imo_basic_retrieval_runtime.yaml} & 当前模型、图 artifact、50/200/100、PPR 参数与 fusion 权重。 \\
+\path{configs/lean_imo_basic_qwen_tool_eval_none_timeout_9112p5_compact.yaml} & Basic 评测的 \code{query_top_k=50} 与 retrieval protocol。 \\
+\path{src/leansearchv2/minif2f_eval/retrieval.py} & 工具 query 校验、graph request 参数、最终 top-50 截取。 \\
+\path{src/leansearchv2/standard_client.py} & HTTP 请求字段透传。 \\
+\path{src/leansearchv2/server.py} & FastAPI request 到 pipeline 的逐 query 分发。 \\
+\path{src/leansearchv2/pipeline.py} & query embedding 包装、cuVS、两次 rerank、z-score fusion 和最终排序。 \\
+\path{src/leansearchv2/graph/augment.py} & seed 权重、PPR 调用、top-200 union、combined score 与 top-100 初筛。 \\
+\path{src/leansearchv2/graph/ppr.py} & 行随机转移矩阵、dangling mask、PPR 递推和停止条件。 \\
+\path{src/leansearchv2/graph/artifact.py} & dependency 图构建与边方向。 \\
+\path{artifacts/graph_standard_real/jixia_merged_graph_dep_only/edge_stats.json} & 当前图规模、边类型和边权的实物证据。 \\
+\bottomrule
+\end{longtable}
+
+最终最重要的三点是：
+\begin{enumerate}
+  \item query 在 embedding 前只做非空校验和固定 instruction 包装；合法原文
+        不会被 strip、lower-case、Lean 解析或语义改写；
+  \item PPR 的 dangling mass 按 personalized seed 分布回注，候选先经过
+        $\widehat q+\widehat p-0.05\log(1+d)$ 初筛到 top-100；
+  \item 最终分数是第二次 reranker 的 $q_i^{(2)}$ 加上 0.005 倍 PPR
+        population z-score。每个进入 top-100 的 graph-only 节点都有实际
+        reranker 分数；未进入 top-100 的节点不参与最终 fusion，而不是
+        以 $q_i=0$ 参与。
+\end{enumerate}
+
+\end{document}

@@ -1,0 +1,60 @@
+dataset:
+  path: external/superhuman/imobench/lean_proof_bench.csv
+  subset: basic
+  source_repo_commit: 96fa6c4cc3a9bb7450ee7b6773b659d3a030dace
+
+experiment:
+  limit: 30
+  offset: 0
+  parallelism: 4
+  system: compiler_plus_standard_query
+  output_dir: artifacts/imo_basic_gemini31pro_websearch_high_standard8_all30_20260804
+  input_cost_per_mtok: 2.0
+  output_cost_per_mtok: 12.0
+  web_search_cost_per_1000_queries: 14.0
+
+protocol:
+  model:
+    provider: gemini_vertex
+    project_id: brcl-cstm-r-seas-cs-alpha
+    region: global
+    served_model_name: gemini-3.1-pro-preview-customtools
+    credentials_file: /home/simpson561/.config/gcloud/application_default_credentials.json
+    timeout_s: 3600
+    operation_retries: 3
+    thinking_level: HIGH
+    enable_google_search: true
+    tool_choice: required
+    retrieval_history_full_results: 1
+  retrieval:
+    base_url: http://127.0.0.1:18002
+    timeout_s: 600
+    operation_retries: 2
+    candidate_top_k_before_rerank: 50
+    graph_expand_m: 200
+    graph_final_top_k: 100
+    rank_fusion: qwen_ppr_zscore
+  compiler:
+    project_dir: external/Mathlib4
+    lake_path: /home/simpson561/.elan/bin/lake
+    lean_version: v4.28.0-rc1
+    use_os_sandbox: false
+    max_output_bytes: 1048576
+    operation_retries: 1
+  prompt_template: imo_gemini31pro_native_tools_websearch_no_benchmark_leakage_v2
+  max_query_calls_per_attempt: 8
+  max_compiler_calls_per_attempt: 8
+  stagnation_repeat_limit: null
+  query_top_k: 10
+  compiler_timeout_s: 600
+  attempt_timeout_s: 28800
+  temperature: 0.0
+  top_p: 1.0
+  max_tokens: 65536
+  sampling_top_k: null
+  base_seed: 20260804
+  infrastructure_retries: 0
+  bootstrap_resamples: 10000
+  bootstrap_seed: 20260804
+  systems:
+    - compiler_plus_standard_query

@@ -1,0 +1,23 @@
+# FATE-H compiler-feedback-only pilot with Claude Sonnet 5 on Vertex AI.
+# No retriever is used (`reproduce_prove.py --retriever-modes none`).
+# Authentication uses Google Cloud ADC; no credentials are stored here.
+
+llm:
+  sonnet5_vertex:
+    provider: anthropic_vertex
+    project_id: brcl-cstm-r-seas-cs-alpha
+    region: global
+    model: claude-sonnet-5
+    temperature: 0.0
+    max_tokens: 32768
+    timeout_s: 3600
+    max_retries: 3
+
+prove:
+  reflection_rounds: 8
+  parallelism: 4
+  strict_integrity: true
+  prover_max_retries: 3
+  verifier_max_retries: 3
+  prover_llm: sonnet5_vertex
+  query_llm: sonnet5_vertex

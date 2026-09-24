@@ -223,12 +223,16 @@ data/cuvs/
 data/cache/
 data/corpus*/
 data/minif2f/
+data/lean_imo_bench/
 artifacts/
 docker_asset_context/
 dist/assets/
 external/Mathlib4/
+external/Mathlib4.lock
+external/superhuman/
 outputs/
 reports/
+events.json
 *.local.yaml
 config.local.*.yaml
 config.local.yaml

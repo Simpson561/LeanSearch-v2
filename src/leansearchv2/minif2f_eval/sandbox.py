@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,6 +22,12 @@ SANDBOX_CONFIGURATION_PREFIX = "LEANSEARCH_SANDBOX_CONFIGURATION_ERROR:"
 SANDBOX_INFRASTRUCTURE_PREFIX = "LEANSEARCH_SANDBOX_INFRASTRUCTURE_ERROR:"
 SANDBOX_PROCESS_HEADROOM = 128
 SANDBOX_PROCESS_LIMIT_CAP = 3072
+LEAN_PROJECT_ENV_KEYS = (
+    "LEAN_PATH",
+    "LEAN_SRC_PATH",
+    "LEAN_SYSROOT",
+    "LD_LIBRARY_PATH",
+)
 
 
 class SandboxConfigurationError(RuntimeError):
@@ -33,6 +40,14 @@ class InstalledLeanToolchain:
     root: Path
     lake: Path
     lean: Path
+
+
+@dataclass(frozen=True)
+class ProjectLeanEnvironment:
+    """Canonical Lake-derived paths safe to copy into the child environment."""
+
+    values: dict[str, str]
+    read_paths: tuple[Path, ...]
 
 
 def landlock_abi() -> int:
@@ -123,7 +138,7 @@ def resolve_installed_toolchain(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                timeout=10,
+                timeout=30,
                 env={
                     "HOME": str(project),
                     "PATH": str(root / "bin"),
@@ -158,6 +173,126 @@ def _existing_real_paths(paths: Iterable[Path]) -> list[str]:
             if normalized not in result:
                 result.append(normalized)
     return result
+
+
+def _is_within(path: Path, roots: tuple[Path, ...]) -> bool:
+    return any(path == root or path.is_relative_to(root) for root in roots)
+
+
+def _canonical_project_path(raw_path: str, roots: tuple[Path, ...], key: str) -> Path:
+    path = Path(raw_path)
+    if not path.is_absolute():
+        raise SandboxConfigurationError(f"{key} contains a non-absolute path: {raw_path!r}")
+    resolved = path.resolve(strict=False)
+    if not _is_within(resolved, roots):
+        raise SandboxConfigurationError(
+            f"{key} escapes the trusted project/toolchain roots: {resolved}"
+        )
+    return resolved
+
+
+def resolve_project_environment(
+    project_dir: str | Path,
+    toolchain: InstalledLeanToolchain,
+) -> ProjectLeanEnvironment:
+    """Ask exact trusted Lake for paths, then canonicalize every returned entry."""
+
+    project = Path(project_dir).resolve()
+    roots = (project, toolchain.root.resolve())
+    with tempfile.TemporaryDirectory(prefix="leansearchv2-lake-env-") as temporary:
+        completed = subprocess.run(
+            [str(toolchain.lake), "env", "printenv", *LEAN_PROJECT_ENV_KEYS],
+            cwd=project,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            env={
+                "HOME": temporary,
+                "TMPDIR": temporary,
+                "PATH": os.pathsep.join((str(toolchain.root / "bin"), "/usr/bin", "/bin")),
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+                "ELAN_TOOLCHAIN": EXPECTED_LEAN_TOOLCHAIN,
+                "ELAN_NO_UPDATE_CHECK": "1",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+            },
+            check=False,
+        )
+    lines = completed.stdout.rstrip("\n").split("\n") if completed.stdout else []
+    if completed.returncode != 0 or len(lines) != len(LEAN_PROJECT_ENV_KEYS):
+        detail = completed.stderr.strip() or f"exit code {completed.returncode}"
+        raise SandboxConfigurationError(
+            f"exact Lake could not derive the Lean project environment: {detail}"
+        )
+
+    values: dict[str, str] = {}
+    read_paths: list[Path] = []
+    for key, raw_value in zip(LEAN_PROJECT_ENV_KEYS, lines, strict=True):
+        raw_paths = raw_value.split(os.pathsep)
+        if not raw_value or any(not item for item in raw_paths):
+            raise SandboxConfigurationError(f"exact Lake returned an empty {key} entry")
+        canonical = [
+            path
+            for item in raw_paths
+            if (path := _canonical_project_path(item, roots, key)).exists()
+        ]
+        if not canonical:
+            raise SandboxConfigurationError(f"exact Lake returned no existing {key} paths")
+        if key == "LEAN_SYSROOT" and canonical != [toolchain.root.resolve()]:
+            raise SandboxConfigurationError(
+                f"LEAN_SYSROOT must be the exact installed toolchain: {toolchain.root}"
+            )
+        values[key] = os.pathsep.join(str(path) for path in canonical)
+        for path in canonical:
+            if path not in read_paths:
+                read_paths.append(path)
+    return ProjectLeanEnvironment(values=values, read_paths=tuple(read_paths))
+
+
+def _resolve_linked_libraries(
+    executable: Path,
+    project_environment: ProjectLeanEnvironment,
+) -> list[Path]:
+    ldd = Path("/usr/bin/ldd")
+    if not ldd.is_file():
+        raise SandboxConfigurationError("trusted /usr/bin/ldd is unavailable")
+    completed = subprocess.run(
+        [str(ldd), str(executable)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=10,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C",
+            "LC_ALL": "C",
+            "LD_LIBRARY_PATH": project_environment.values["LD_LIBRARY_PATH"],
+        },
+        check=False,
+    )
+    if completed.returncode != 0 or "not found" in completed.stdout:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise SandboxConfigurationError(
+            f"cannot resolve runtime libraries for {executable}: {detail}"
+        )
+    libraries: list[Path] = []
+    for raw_line in completed.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("linux-vdso"):
+            continue
+        candidate = line.split("=>", 1)[1].strip().split()[0] if "=>" in line else line.split()[0]
+        if not candidate.startswith("/"):
+            continue
+        path = Path(candidate).resolve(strict=True)
+        if path not in libraries:
+            libraries.append(path)
+    if not libraries:
+        raise SandboxConfigurationError(f"no runtime libraries resolved for {executable}")
+    return libraries
 
 
 def _same_uid_task_count() -> int:
@@ -203,6 +338,7 @@ def _sandbox_process_limit() -> int:
 def clean_sandbox_environment(
     writable_dir: Path,
     toolchain: InstalledLeanToolchain,
+    project_environment: ProjectLeanEnvironment,
 ) -> dict[str, str]:
     """Build a small environment from scratch; never copy the parent env."""
 
@@ -212,13 +348,8 @@ def clean_sandbox_environment(
     tmp = writable_dir / "tmp"
     for directory in (home, cache, config, tmp):
         directory.mkdir(parents=True, exist_ok=True)
-    git_config = config / "gitconfig"
-    git_config.write_text("", encoding="utf-8")
-    return {
-        # Lake queries existing dependency Git metadata even for `lake env`.
-        # Landlock grants execute only to the exact git binary, so adding the
-        # system bin directory to PATH does not make other programs runnable.
-        "PATH": os.pathsep.join((str(toolchain.root / "bin"), "/usr/bin", "/bin")),
+    environment = {
+        "PATH": str(toolchain.root / "bin"),
         "HOME": str(home),
         "TMPDIR": str(tmp),
         "XDG_CACHE_HOME": str(cache),
@@ -231,10 +362,10 @@ def clean_sandbox_environment(
         "ELAN_NO_UPDATE_CHECK": "1",
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": str(git_config),
         "LEANSEARCH_SANDBOX_ACTIVE": "1",
     }
+    environment.update(project_environment.values)
+    return environment
 
 
 def build_sandbox_policy(
@@ -244,8 +375,11 @@ def build_sandbox_policy(
     toolchain: InstalledLeanToolchain,
     timeout_s: float,
     memory_limit_mb: int | None = None,
-    extra_read_execute_paths: Iterable[Path] = (),
+    executable: Path | None = None,
+    project_environment: ProjectLeanEnvironment | None = None,
+    extra_read_paths: Iterable[Path] = (),
     writable_dir: Path | None = None,
+    allow_regular_file_writes: bool = False,
 ) -> dict[str, Any]:
     """Construct one fail-closed Landlock/seccomp policy."""
 
@@ -256,6 +390,19 @@ def build_sandbox_policy(
         )
     scratch = scratch_dir.resolve()
     project = project_dir.resolve()
+    trusted_executable = (executable or toolchain.lean).resolve()
+    if not trusted_executable.is_file() or not os.access(trusted_executable, os.X_OK):
+        raise SandboxConfigurationError(
+            f"sandbox executable is unavailable or not executable: {trusted_executable}"
+        )
+    if type(allow_regular_file_writes) is not bool:
+        raise SandboxConfigurationError("allow_regular_file_writes must be a bool")
+    if memory_limit_mb is not None and (
+        type(memory_limit_mb) is not int or memory_limit_mb < 1
+    ):
+        raise SandboxConfigurationError(
+            "memory_limit_mb must be a positive integer or None"
+        )
     writable = (writable_dir or (scratch / "work")).resolve()
     try:
         writable.relative_to(scratch)
@@ -264,52 +411,50 @@ def build_sandbox_policy(
             f"sandbox writable directory must be inside its scratch root: {writable}"
         ) from exc
     writable.mkdir(parents=True, exist_ok=True)
-    extras = [Path(path).resolve() for path in extra_read_execute_paths]
-    environment = clean_sandbox_environment(writable, toolchain)
+    resolved_environment = project_environment or resolve_project_environment(
+        project, toolchain
+    )
+    extras = [Path(path).resolve(strict=True) for path in extra_read_paths]
+    environment = clean_sandbox_environment(writable, toolchain, resolved_environment)
     system_read_paths = _existing_real_paths(
         Path(path)
         for path in (
-            "/usr",
-            "/lib",
-            "/lib64",
             "/etc/ld.so.cache",
-            "/etc/localtime",
-            "/etc/nsswitch.conf",
-            "/etc/hosts",
             "/dev/null",
             "/dev/urandom",
             "/dev/random",
         )
     )
+    linked_libraries = _resolve_linked_libraries(
+        trusted_executable, resolved_environment
+    )
+    dynamic_loaders = [
+        path for path in linked_libraries if path.name.startswith("ld-linux-")
+    ]
+    if len(dynamic_loaders) != 1:
+        raise SandboxConfigurationError(
+            f"expected one exact dynamic loader for {trusted_executable}, found {dynamic_loaders}"
+        )
     read_paths = _existing_real_paths(
         [Path(path) for path in system_read_paths]
-        + [toolchain.root, project, scratch]
+        + list(resolved_environment.read_paths)
+        + linked_libraries
+        + [trusted_executable, scratch]
         + extras
-    )
-    runtime_executables = [
-        Path("/lib64/ld-linux-x86-64.so.2"),
-        Path("/lib/ld-linux-aarch64.so.1"),
-    ]
-    git_path = shutil.which("git")
-    if git_path:
-        runtime_executables.append(Path(git_path))
-    execute_paths = _existing_real_paths(
-        [toolchain.root] + extras + runtime_executables
     )
     process_limit = _sandbox_process_limit()
     return {
         "schema_version": 1,
         "landlock_abi": abi,
         "read_paths": read_paths,
-        "execute_paths": execute_paths,
-        # Policy and launch shims live in the read-only scratch root. Only
+        "execute_paths": [str(trusted_executable), str(dynamic_loaders[0])],
+        # Policy and source controls live in the read-only scratch root. Only
         # this child subtree is mutable after Landlock is active.
-        "write_paths": [str(writable)],
-        # Git opens /dev/null O_RDWR while Lake checks dependency metadata.
+        "write_paths": [str(writable)] if allow_regular_file_writes else [],
         # This character-device sink stores no data; regular filesystem writes
-        # remain confined to write_paths (the isolated scratch directory).
+        # remain confined to write_paths (the isolated work directory).
         "read_write_device_paths": _existing_real_paths([Path("/dev/null")]),
-        "cwd": str(project),
+        "cwd": str(writable),
         "environment": environment,
         "rlimits": {
             "core_bytes": 0,
@@ -321,9 +466,11 @@ def build_sandbox_policy(
             # of extra processes merely because this is a shared account.
             "processes": process_limit,
             "cpu_seconds": max(2, int(timeout_s) + 2),
-            "memory_bytes": (memory_limit_mb or 8192) * 1024 * 1024,
+            "memory_bytes": (memory_limit_mb if memory_limit_mb is not None else 8192)
+            * 1024
+            * 1024,
         },
-        "allowed_executable": str(toolchain.lake.resolve()),
+        "allowed_executable": str(trusted_executable),
         "network": "deny",
     }
 
@@ -349,28 +496,3 @@ def sandbox_command(
         str(executable.resolve()),
         *list(args),
     ]
-
-
-def write_sandboxed_lake_shim(
-    path: Path,
-    *,
-    policy_path: Path,
-    lake_path: Path,
-) -> None:
-    """Write a trusted executable shim for lean-interact's lake_path slot."""
-
-    argv_prefix = [
-        sys.executable,
-        str(sandbox_exec_path()),
-        str(policy_path),
-        "--",
-        str(lake_path.resolve()),
-    ]
-    path.write_text(
-        "#!" + sys.executable + "\n"
-        "import os, sys\n"
-        f"prefix = {argv_prefix!r}\n"
-        "os.execv(prefix[0], prefix + sys.argv[1:])\n",
-        encoding="utf-8",
-    )
-    path.chmod(0o700)

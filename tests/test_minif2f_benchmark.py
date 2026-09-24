@@ -8,11 +8,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from leansearchv2.minif2f_eval.benchmark import dataset_manifest, load_minif2f
+from leansearchv2.minif2f_eval.benchmark import (
+    dataset_manifest,
+    load_minif2f,
+    split_source_attestation,
+    validation_manifest,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PINNED_DATASET = REPO_ROOT / "data" / "minif2f" / "brando-minif2f-lean4"
+PINNED_DATASET = (
+    REPO_ROOT / "data" / "minif2f" / "yangky11-5746-cat-informal-lean4"
+)
 
 
 def _row(problem_id: str, split: str, index: int) -> dict[str, str]:
@@ -24,6 +31,13 @@ def _row(problem_id: str, split: str, index: int) -> dict[str, str]:
         "nl_statement": f"Problem {index}",
         "nl_proof": f"private proof {index}",
     }
+
+
+def _cat_row(problem_id: str, split: str, index: int) -> dict[str, str]:
+    row = _row(problem_id, split, index)
+    row["informal_stmt"] = row.pop("nl_statement")
+    row["informal_proof"] = row.pop("nl_proof")
+    return row
 
 
 def _write_jsonl(root: Path, source_split: str, rows: list[dict[str, str]]) -> Path:
@@ -121,6 +135,45 @@ class MiniF2FJsonlLoaderTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing.*nl_proof"):
                 load_minif2f(root, "valid")
 
+    def test_cat_searcher_aliases_are_normalized_without_exposing_proof(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            row = _cat_row("cat_aliases", "valid", 7)
+            _write_jsonl(root, "valid", [row])
+
+            problems = load_minif2f(root, "valid")
+
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0].informal_statement, "Problem 7")
+        self.assertNotIn("informal_proof", problems[0].to_dict())
+        self.assertNotIn("private proof", repr(problems))
+
+    def test_conflicting_canonical_and_cat_aliases_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            row = _row("conflicting", "valid", 0)
+            row["informal_stmt"] = "different statement"
+            _write_jsonl(root, "valid", [row])
+
+            with self.assertRaisesRegex(ValueError, "conflicting aliases.*nl_statement"):
+                load_minif2f(root, "valid")
+
+    def test_jsonl_source_attestation_counts_lines_without_parsing_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True)
+            (data_dir / "test.jsonl").write_bytes(
+                b"not JSON and must not be parsed\n\nprivate test content\n"
+            )
+
+            attestation = split_source_attestation(root, "test")
+
+        self.assertFalse(attestation["rows_materialized"])
+        source = attestation["source_files"][0]
+        self.assertEqual(source["row_count_from_metadata"], 2)
+        self.assertEqual(source["row_count_method"], "jsonl_nonempty_line_count")
+
     def test_manifest_hashes_safe_rows_and_records_deterministic_prefix_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -145,7 +198,8 @@ class MiniF2FJsonlLoaderTests(unittest.TestCase):
         self.assertFalse(first["revision_attested"])
         self.assertEqual(
             first["expected_dataset_revision"],
-            "f4fc25ce830b0ecadc9e626827e8730bf74610c2",
+            "cat-searcher/70a1249ce240667f6bcdd1ccd62f847f0e065d57"
+            "+yangky11/5746b7d6c47855ce1294bed87329618ff7f1bc31-composite-v3",
         )
         self.assertEqual(first["splits"]["valid"]["count"], 55)
         self.assertEqual(first["splits"]["test"]["count"], 3)
@@ -183,30 +237,33 @@ class MiniF2FJsonlLoaderTests(unittest.TestCase):
 
 class PinnedMiniF2FDatasetTests(unittest.TestCase):
     @unittest.skipUnless(PINNED_DATASET.exists(), "pinned MiniF2F checkout is unavailable")
-    def test_pinned_parquet_layout_has_expected_counts_and_split_local_identity(self) -> None:
+    def test_pinned_jsonl_layout_is_attested_without_materializing_test_rows(self) -> None:
         valid = load_minif2f(PINNED_DATASET, "valid")
-        test = load_minif2f(PINNED_DATASET, "test")
-        manifest = dataset_manifest(PINNED_DATASET)
+        manifest = validation_manifest(PINNED_DATASET)
 
         self.assertEqual(len(valid), 244)
-        self.assertEqual(len(test), 244)
         self.assertEqual(valid[0].source_index, 0)
-        self.assertEqual(test[0].source_index, 0)
-        self.assertEqual(sum(problem.problem_id == "amc12b_2020_21" for problem in valid), 1)
-        self.assertEqual(sum(problem.problem_id == "amc12b_2020_21" for problem in test), 1)
-        self.assertTrue(all("nl_proof" not in problem.to_dict() for problem in valid + test))
+        self.assertEqual(sum(problem.problem_id == "amc12a_2019_p21" for problem in valid), 1)
+        self.assertTrue(
+            all("informal_proof" not in problem.to_dict() for problem in valid)
+        )
         self.assertTrue(manifest["revision_attested"])
+        self.assertFalse(manifest["test_rows_materialized"])
+        test_source = manifest["splits"]["test_source_attestation"]["source_files"][0]
+        self.assertEqual(test_source["row_count_from_metadata"], 244)
+        self.assertEqual(test_source["row_count_method"], "jsonl_nonempty_line_count")
         self.assertEqual(
             manifest["dataset_revision"],
-            "f4fc25ce830b0ecadc9e626827e8730bf74610c2",
+            "cat-searcher/70a1249ce240667f6bcdd1ccd62f847f0e065d57"
+            "+yangky11/5746b7d6c47855ce1294bed87329618ff7f1bc31-composite-v3",
         )
         self.assertEqual(
             manifest["splits"]["valid"]["source_files"][0]["sha256"],
-            "5840f19bebaea55d888ff9d64a408de2920573f491a27dd237a8a1e10ec6300b",
+            "c8ef00af217c29058c7eabdac9aa0e8234a44fdc91cd36758c055de670a7e9bb",
         )
         self.assertEqual(
-            manifest["splits"]["test"]["source_files"][0]["sha256"],
-            "95cf852f61754d69800341c672752403dfae3173eb7b2c80da89a3ccea491101",
+            test_source["sha256"],
+            "d961709d5e48efd6d55089c15cc49dee641509622420749c690424e6d6883f35",
         )
 
 

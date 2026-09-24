@@ -23,8 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
 
 from ..llm import LLMClient
 from ..standard_client import SearchResult, StandardClient
@@ -108,6 +108,48 @@ class ReasoningResult:
         }
 
 
+@dataclass
+class BudgetedReasoningResult:
+    """Paper-style multi-branch reasoning result.
+
+    MathlibMPR Table 2 uses two branches per query.  The first accepted
+    branch supplies the output and stops any still-running sibling.  If no
+    branch is accepted, the final filtered lists from every completed branch
+    are pooled before applying the same rank-discount aggregation rule.
+    """
+
+    result: ReasoningResult
+    branch_budget: int
+    winning_branch: int | None
+    branch_statuses: list[str]
+    branch_results: list[ReasoningResult | None]
+    branch_errors: list[str | None]
+
+    @property
+    def entries(self) -> list[tuple[str, float, SearchResult]]:
+        return self.result.entries
+
+    @property
+    def status(self) -> str:
+        return self.result.status
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.result.to_dict()
+        payload.update(
+            {
+                "branch_budget": self.branch_budget,
+                "winning_branch": self.winning_branch,
+                "branch_statuses": list(self.branch_statuses),
+                "branch_errors": list(self.branch_errors),
+                "branch_results": [
+                    branch.to_dict() if branch is not None else None
+                    for branch in self.branch_results
+                ],
+            }
+        )
+        return payload
+
+
 def _step_desc_for_query(plan: ProofPlan, query: str) -> str:
     """Pick a human-readable step description to feed the filter prompt."""
     for q in plan.definition_queries:
@@ -129,6 +171,8 @@ async def _batch_search(
     top_k: int,
     rerank: bool,
     concurrency: int,
+    search_kwargs: dict[str, Any] | None = None,
+    strict_errors: bool = False,
 ) -> dict[str, list[SearchResult]]:
     """Fan out one /search per query (concurrency-bounded). Returns
     `{query: results}`. Empty-results queries map to `[]`."""
@@ -139,8 +183,20 @@ async def _batch_search(
     async def one(q: str) -> tuple[str, list[SearchResult]]:
         async with sem:
             try:
-                return q, await retriever.search(q, top_k=top_k, rerank=rerank)
+                docs = await retriever.search(
+                    q,
+                    top_k=top_k,
+                    rerank=rerank,
+                    **dict(search_kwargs or {}),
+                )
+                # Graph search may build and return a larger internal pool
+                # (for example graph_final_top_k=100) before exposing the
+                # same top-k contract to the reasoning filter as standard
+                # search.  Keep that internal budget invisible downstream.
+                return q, docs[:top_k]
             except Exception:
+                if strict_errors:
+                    raise
                 return q, []
 
     pairs = await asyncio.gather(*[one(q) for q in queries])
@@ -176,6 +232,10 @@ async def run_reasoning(
     big_loop: int = 3,
     retriever_concurrency: int = 8,
     retriever_rerank: bool = True,
+    retriever_search_kwargs: dict[str, Any] | None = None,
+    filter_max_docs: int = 20,
+    before_search_batch: Callable[[], Awaitable[bool]] | None = None,
+    strict_retrieval_errors: bool = False,
 ) -> ReasoningResult:
     """Run the GetQuery -> Search -> Filter -> Judge loop until the judge says
     "good" or we exhaust the big loop budget. Pass a `LLMClient` to use one
@@ -201,19 +261,28 @@ async def run_reasoning(
             previous_quality_reasoning=prev_reasoning,
         )
         all_queries = plan.all_queries
-        query_to_docs = await _batch_search(
-            retriever,
-            all_queries,
-            top_k=search_top_k,
-            rerank=retriever_rerank,
-            concurrency=retriever_concurrency,
-        )
+        search_allowed = True
+        if before_search_batch is not None:
+            search_allowed = bool(await before_search_batch())
+        if search_allowed:
+            query_to_docs = await _batch_search(
+                retriever,
+                all_queries,
+                top_k=search_top_k,
+                rerank=retriever_rerank,
+                concurrency=retriever_concurrency,
+                search_kwargs=retriever_search_kwargs,
+                strict_errors=strict_retrieval_errors,
+            )
+        else:
+            query_to_docs = {query: [] for query in all_queries}
         query_to_step_desc = {q: _step_desc_for_query(plan, q) for q in all_queries}
         filtered, filter_reason = await filter_results(
             llms.filter,
             formal_statement=problem.formal_statement,
             query_to_docs=query_to_docs,
             query_to_step_desc=query_to_step_desc,
+            max_docs_to_llm=filter_max_docs,
         )
         verdict, quality_reason = await judge(
             llms.judge,
@@ -244,5 +313,171 @@ async def run_reasoning(
     )
 
 
+async def run_reasoning_budgeted(
+    problem: Problem,
+    retriever: StandardClient,
+    branch_llms: list[ReasoningLLMs | LLMClient],
+    *,
+    search_top_k: int = 30,
+    output_top_k: int = 100,
+    big_loop: int = 3,
+    retriever_concurrency: int = 8,
+    retriever_rerank: bool = True,
+    retriever_search_kwargs: dict[str, Any] | None = None,
+    filter_max_docs: int = 20,
+    before_search_batch: Callable[[], Awaitable[bool]] | None = None,
+    strict_retrieval_errors: bool = False,
+) -> BudgetedReasoningResult:
+    """Run the paper's independent-branch budget for one problem.
+
+    Branches start concurrently.  The first branch judged ``good`` wins and
+    any sibling that has not already completed is cancelled (``early_stop``).
+    When no branch is accepted, all branches' final filtered lists are pooled
+    and reranked with the paper's positional discount.  A distinct LLM bundle
+    per branch keeps calls independent and makes per-branch usage auditable.
+    """
+    if not branch_llms:
+        raise ValueError("branch_llms must contain at least one branch")
+
+    branch_budget = len(branch_llms)
+    branch_results: list[ReasoningResult | None] = [None] * branch_budget
+    branch_errors: list[str | None] = [None] * branch_budget
+    branch_statuses: list[str] = ["running"] * branch_budget
+    completions: asyncio.Queue[tuple[int, ReasoningResult | None, BaseException | None]] = (
+        asyncio.Queue()
+    )
+
+    async def run_branch(
+        branch_index: int,
+        llms: ReasoningLLMs | LLMClient,
+    ) -> ReasoningResult:
+        try:
+            result = await run_reasoning(
+                problem,
+                retriever,
+                llms,
+                search_top_k=search_top_k,
+                output_top_k=output_top_k,
+                big_loop=big_loop,
+                retriever_concurrency=retriever_concurrency,
+                retriever_rerank=retriever_rerank,
+                retriever_search_kwargs=retriever_search_kwargs,
+                filter_max_docs=filter_max_docs,
+                before_search_batch=before_search_batch,
+                strict_retrieval_errors=strict_retrieval_errors,
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            await completions.put((branch_index, None, exc))
+            raise
+        await completions.put((branch_index, result, None))
+        return result
+
+    tasks = [
+        asyncio.create_task(run_branch(index, llms), name=f"reasoning-branch-{index}")
+        for index, llms in enumerate(branch_llms)
+    ]
+    winning_branch: int | None = None
+    completed_count = 0
+
+    try:
+        while completed_count < branch_budget:
+            branch_index, result, error = await completions.get()
+            completed_count += 1
+            if error is not None:
+                branch_errors[branch_index] = f"{type(error).__name__}: {error}"
+                branch_statuses[branch_index] = "error"
+                continue
+            assert result is not None
+            branch_results[branch_index] = result
+            branch_statuses[branch_index] = result.status
+            if result.status != "good":
+                continue
+
+            winning_branch = branch_index
+            # Give branches that completed in the same event-loop turn a
+            # chance to publish their terminal result before cancellation.
+            await asyncio.sleep(0)
+            for index, task in enumerate(tasks):
+                if index != branch_index and not task.done():
+                    branch_statuses[index] = "early_stop"
+                    task.cancel()
+            break
+    finally:
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+
+    # A sibling may have finished between the winning queue event and the
+    # cancellation sweep.  Preserve that real terminal status in the trace.
+    for index, outcome in enumerate(outcomes):
+        if isinstance(outcome, ReasoningResult):
+            branch_results[index] = outcome
+            branch_statuses[index] = outcome.status
+        elif isinstance(outcome, asyncio.CancelledError):
+            branch_statuses[index] = "early_stop"
+        elif isinstance(outcome, BaseException) and branch_errors[index] is None:
+            branch_errors[index] = f"{type(outcome).__name__}: {outcome}"
+            branch_statuses[index] = "error"
+
+    if strict_retrieval_errors and any(branch_errors):
+        errors = "; ".join(error for error in branch_errors if error)
+        raise RuntimeError(f"reasoning branch retrieval failed: {errors}")
+
+    if winning_branch is not None:
+        winner = branch_results[winning_branch]
+        assert winner is not None
+        final_result = winner
+    else:
+        completed_results = [result for result in branch_results if result is not None]
+        if not completed_results:
+            errors = "; ".join(error for error in branch_errors if error)
+            raise RuntimeError(f"all reasoning branches errored: {errors}")
+
+        pooled: dict[str, list[SearchResult]] = {}
+        filter_reasoning: list[str] = []
+        quality_reasoning: list[str] = []
+        for branch_index, branch in enumerate(branch_results):
+            if branch is None:
+                continue
+            for query_index, (query, docs) in enumerate(branch.filtered.items()):
+                # Prefixing prevents identical query text in two independent
+                # branches from overwriting one another or losing a rank vote.
+                pooled[f"branch-{branch_index}:{query_index}:{query}"] = docs
+            filter_reasoning.append(
+                f"[branch {branch_index}]\n{branch.filter_reasoning}"
+            )
+            quality_reasoning.append(
+                f"[branch {branch_index}]\n{branch.quality_reasoning}"
+            )
+        representative = completed_results[0]
+        final_result = ReasoningResult(
+            problem_id=problem.problem_id,
+            status="fail",
+            big_loop_count=max(result.big_loop_count for result in completed_results),
+            plan=representative.plan,
+            filtered=pooled,
+            filter_reasoning="\n\n".join(filter_reasoning),
+            quality_reasoning="\n\n".join(quality_reasoning),
+            entries=_rank_method1(pooled, top_k=output_top_k),
+        )
+
+    return BudgetedReasoningResult(
+        result=final_result,
+        branch_budget=branch_budget,
+        winning_branch=winning_branch,
+        branch_statuses=branch_statuses,
+        branch_results=branch_results,
+        branch_errors=branch_errors,
+    )
+
+
 # Re-export for convenience
-__all__ = ["Problem", "ReasoningLLMs", "ReasoningResult", "run_reasoning", "union_unique_results"]
+__all__ = [
+    "BudgetedReasoningResult",
+    "Problem",
+    "ReasoningLLMs",
+    "ReasoningResult",
+    "run_reasoning",
+    "run_reasoning_budgeted",
+    "union_unique_results",
+]

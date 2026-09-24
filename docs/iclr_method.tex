@@ -1,0 +1,92 @@
+\section{\METHODNAME{}}
+\label{sec:method}
+
+To utilize the power of dependency graph, we introduced \METHODNAME{}.
+The central component of \METHODNAME{} is a \textbf{graph-based retrieval mechanism} for Lean theorem proving. It represents Mathlib as a directed declaration dependency graph and uses query-personalized propagation to move from semantically relevant declarations to their formal prerequisites.
+A \textbf{graph-aware candidate pipeline} then combines semantic relevance, dependency structure, and cross-encoder reranking. We use this retriever inside an agentic proving loop and optionally equip the loop with formal failure memory. Standard versus reasoning-guided search and memory on versus off define variants of the same method.
+
+\subsection{Mathlib Declaration Dependency Graph}
+\label{sec:method:graph}
+
+\METHODNAME{} constructs a directed graph $\mathcal{G}=(\mathcal{V},\mathcal{E})$ from the structured references in
+Mathlib using static analysis by jixia tool \citep{jixia2024}. Each node $i\in\mathcal{V}$ represents one declaration together with its formal statement and available natural-language description. An edge $i\rightarrow j$ indicates that declaration $i$ references declaration $j$ in its type or value. The edge direction follows proof dependency: starting from a declaration related to the query, graph traversal reaches definitions and lemmas that can support its use in a Lean proof.
+
+This construction adds formal structure that is absent from embedding similarity. Two declarations can have different surface forms while sharing a useful prerequisite, and a semantically matched theorem can lead directly to the definitions required to apply it. The graph makes both relations available during retrieval without changing the underlying Mathlib corpus.
+
+\subsection{Query-Conditioned Graph Retrieval}
+\label{sec:method:retrieval}
+
+Given a query $q$, \METHODNAME{} first retrieves semantically related declarations as anchors using the LeanSearch v2 embedding--reranking pipeline~\citep{leansearchv2}. It uses \texttt{Qwen3-Embedding-8B} \citep{qwen3embedding} to encode the query and \texttt{Qwen3-Reranker-8B} \citep{qwen3embedding} to assign each query--declaration pair a relevance score
+\begin{equation}
+  q_i =
+  \frac{\exp(\ell_{\mathrm{yes},i})}
+       {\exp(\ell_{\mathrm{yes},i})+\exp(\ell_{\mathrm{no},i})},
+  \label{eq:qwen-score}
+\end{equation}
+where $\ell_{\mathrm{yes},i}$ and $\ell_{\mathrm{no},i}$ are the terminal reranker logits. The top $K$ declarations form the semantic seed set $S$.
+
+\paragraph{Query-personalized propagation.}
+\METHODNAME{} first compute normalized seed scores $v$ to define a restart distribution over graph nodes:
+\begin{equation}
+  v_i = \frac{q_i \cdot \mathbbm{1}[i\in S]}{\sum_{j\in S}q_j}.
+  \label{eq:seed-distribution}
+\end{equation}
+Then, let $P$ be the row-stochastic transition matrix of $\mathcal{G}$ and $\mathcal{D}$ the set of dangling nodes, it computes personalized PageRank \citep{pagerank} by iterating
+\begin{equation}
+  p^{(k+1)} = r v + (1-r)p^{(k)}P
+  + (1-r)\!\left(\sum_{i\in\mathcal{D}}p_i^{(k)}\right)v.
+  \label{eq:ppr}
+\end{equation}
+where $p^{(0)} = v$. The restart term keeps propagation anchored to the query, while the transition term expands each seed toward its dependencies. Returning dangling mass to $v$ preserves the query-specific distribution.
+
+\paragraph{Graph-aware candidate ranking.}
+\METHODNAME{} merges the dense candidate set with the highest-scoring graph neighbors.
+A graph-aware prefilter combines dense relevance and PageRank while downweighting high-degree hubs.
+The retained candidates pass through the Qwen reranker for the second time with the original query.
+The final score adds a small, query-local graph correction to the second-pass relevance score:
+\begin{equation}
+  f_i = \tilde q_i
+  + \lambda\,\operatorname{zscore}_{\mathrm{query}}(p_i),
+  \label{eq:rank-fusion}
+\end{equation}
+where $\tilde q_i$ is the second-pass reranker score.
+This sequence gives graph neighbors access to the same semantic judge as dense candidates and uses the graph signal to resolve close reranker scores. The retriever returns the leading $K=50$ declarations through a common interface.
+
+\subsection{\METHODNAME{} in Agentic Proving Loop}
+\label{sec:method:agent}
+
+\METHODNAME{} places graph retrieval inside a verifier-grounded proof loop as a tool that can be called by LLM provers. Inside an agentic proving loop, an instance contains Lean source $x$ with one target proof hole. At inference round $t$, the prover generates a complete source candidate $Y_t$ from the problem, the preceding candidate $Y_{t-1}$, the latest Lean diagnostic $e_{t-1}$, and optional retrieved declarations $R_t$:
+\begin{equation}
+  Y_t \sim M_{\theta}
+  \left(x,Y_{t-1},e_{t-1},R_t,m_{t-1}\right),
+  \label{eq:prover-update}
+\end{equation}
+where $m_{t-1}$ is optional failure-memory feedback mentioned in \autoref{sec:method:memory}. Lean executes $Y_t$ and returns either a successful elaboration or a structured diagnostic. Each failed candidate is followed by one revision conditioned on the latest verifier feedback, producing a single candidate lineage.
+
+After a failed attempt, the LLM optionally generates five search queries from the theorem, current candidate, and Lean diagnostic. Each query invokes the graph retriever and returns $K$ declarations. \METHODNAME{} deduplicates the retrieved declarations and inserts them next to the previous candidate and diagnostic in the revision prompt. A candidate succeeds when the complete Lean source elaborates without a live \texttt{sorry} and satisfies the proof-hole integrity contract.
+
+\subsection{Optional Formal Failure Memory}
+\label{sec:method:memory}
+
+In experiments for downstream proving tasks, we found that backbone LLM is likely to generating exactly same failed proofs for multiple turns. Failure memory augments the agentic loop with problem-local records of recurrent formal states. For each stable failure, we construct
+\begin{equation}
+  s_t = \left(c_t,\bar e_t,G_t,L_t,\tau_t\right),
+  \label{eq:failure-state}
+\end{equation}
+where $c_t$ is the error category, $\bar e_t$ is the normalized diagnostic, $G_t$ contains unresolved goals, $L_t$ summarizes the local context, and $\tau_t$ is the inferred failing tactic. A deterministic serialization and SHA-256 \citep{sha-256} hash identify repeated states.
+
+When a state recurs, the next prover call receives a compact dead-end record and the failed modifications that reached it. The prover then selects a new repair. The memory also reuses deterministic failures of identical candidates and caches retrieval responses by formal proof state and normalized query. These interventions reduce repeated compiler and retrieval work while preserving the single-lineage search structure.
+
+\subsection{Method Variants}
+\label{sec:method:variants}
+
+To align with the searching loop settings in LeanSearch v2 \citep{leansearchv2}, we also evaluate two retrieval-policy variants of \METHODNAME{}, which are basically similar:
+\begin{itemize}
+  \item \textbf{Standard Mode} invokes graph retrieval after a failed proof attempt using queries conditioned on the current proof state.
+  \item \textbf{Reasoning Mode} introduces an LLM and additionally decomposes the theorem into definition, high-level, and proof-step queries before the first proof attempt. Retrieved evidence is aggregated across subqueries and truncated to $K$ declarations. You can refer to \citet{leansearchv2} for more details.
+\end{itemize}
+
+In the experiments, we evaluated both of two modes of LeanSearch v2 and \METHODNAME{}. However, the reasoning mode of \METHODNAME{} doesn't show the same improvement as in LeanSearch v2, which we will discuss in \autoref{sec:exp}.
+
+\yihan{Add Appendix}
+

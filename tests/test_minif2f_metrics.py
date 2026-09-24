@@ -101,6 +101,26 @@ class PassAtKTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             pass_at_k(incomplete, 1)
 
+    def test_early_success_makes_every_larger_prefix_exactly_known(self) -> None:
+        records = [_record("p", 0), _record("p", 1, success=True)]
+
+        self.assertFalse(pass_at_k(records, 1)["rate"])
+        for k in (8, 16, 32, 64, 128):
+            with self.subTest(k=k):
+                result = pass_at_k(records, k)
+                self.assertEqual(result["solved"], 1)
+                self.assertEqual(result["rate"], 1.0)
+
+    def test_unsolved_short_prefix_and_gap_after_success_are_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "missing.*2"):
+            pass_at_k([_record("p", 0), _record("p", 1)], 8)
+
+        with self.assertRaisesRegex(ValueError, "missing.*1"):
+            pass_at_k(
+                [_record("p", 0, success=True), _record("p", 2)],
+                8,
+            )
+
 
 class AggregateTests(unittest.TestCase):
     def test_per_problem_aggregation_exposes_first_success_calls_timeouts_and_usage(self) -> None:
@@ -137,7 +157,17 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(summary["query_calls"], 3)
         self.assertEqual(summary["timed_out_attempts"], 1)
         self.assertAlmostEqual(summary["timeout_rate"], 1 / 3)
-        self.assertEqual(summary["success_by_k"], {"1": False})
+        self.assertEqual(
+            summary["success_by_k"],
+            {
+                "1": False,
+                "8": True,
+                "16": True,
+                "32": True,
+                "64": True,
+                "128": True,
+            },
+        )
         self.assertEqual(summary["usage_heuristic"], "textual_identifier_match")
         self.assertEqual(summary["usage_attempts"], 2)
         self.assertEqual(summary["usage_matches"], 2)
@@ -256,20 +286,42 @@ class PairedMetricTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "seed"):
             paired_bootstrap_ci(standard, graph, k=1, n_resamples=10, seed=7)
 
-    def test_paired_metrics_align_all_supplied_sample_keys_and_seeds(self) -> None:
-        standard = [_record("p", 0), _record("p", 1, seed=201)]
-        graph_missing_sample = [
-            _record("p", 0, system="compiler_plus_graph_query")
+    def test_paired_metrics_allow_different_justified_tails_and_check_shared_seeds(self) -> None:
+        standard = [
+            _record("p", 0),
+            _record("p", 1, seed=201),
+            _record("p", 2, success=True, seed=202),
         ]
-        with self.assertRaisesRegex(ValueError, "sample sets"):
-            paired_rescue_loss(standard, graph_missing_sample, k=1)
+        graph_early = [
+            _record(
+                "p",
+                0,
+                system="compiler_plus_graph_query",
+                success=True,
+            )
+        ]
+        result = paired_rescue_loss(standard, graph_early, k=8)
+        self.assertEqual(result["both_solved"], 1)
 
-        graph_wrong_later_seed = [
-            _record("p", 0, system="compiler_plus_graph_query"),
-            _record("p", 1, system="compiler_plus_graph_query", seed=202),
+        graph_wrong_shared_seed = [
+            _record(
+                "p",
+                0,
+                system="compiler_plus_graph_query",
+                success=True,
+                seed=999,
+            )
         ]
         with self.assertRaisesRegex(ValueError, "seed"):
-            paired_rescue_loss(standard, graph_wrong_later_seed, k=1)
+            paired_rescue_loss(standard, graph_wrong_shared_seed, k=8)
+
+    def test_paired_unsolved_side_still_requires_full_prefix(self) -> None:
+        standard = [_record("p", index) for index in range(8)]
+        graph_short_failure = [
+            _record("p", 0, system="compiler_plus_graph_query")
+        ]
+        with self.assertRaisesRegex(ValueError, "missing"):
+            paired_rescue_loss(standard, graph_short_failure, k=8)
 
     def test_paired_metrics_require_matching_stage_config_and_split(self) -> None:
         standard = [_record("p", 0)]

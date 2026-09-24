@@ -1,0 +1,68 @@
+dataset:
+  path: external/superhuman/imobench/lean_proof_bench.csv
+  subset: advanced
+  source_repo_commit: 96fa6c4cc3a9bb7450ee7b6773b659d3a030dace
+
+experiment:
+  arm: A2_advanced_free_failure_memory_graph
+  limit: 30
+  offset: 0
+  parallelism: 3
+  system: compiler_plus_graph_query
+  output_dir: artifacts/imo_advanced_gemini31pro_graph_top50_free_failure_memory32_noweb_20260809
+  input_cost_per_mtok: 2.0
+  output_cost_per_mtok: 12.0
+
+protocol:
+  model:
+    provider: gemini_vertex
+    project_id: brcl-cstm-r-seas-cs-alpha
+    region: global
+    served_model_name: gemini-3.1-pro-preview-customtools
+    credentials_file: /home/simpson561/.config/gcloud/application_default_credentials.json
+    timeout_s: 3600
+    operation_retries: 3
+    thinking_level: HIGH
+    enable_google_search: false
+    tool_choice: required
+    retrieval_history_full_results: 1
+  retrieval:
+    base_url: http://127.0.0.1:18002
+    timeout_s: 600
+    operation_retries: 2
+    candidate_top_k_before_rerank: 50
+    graph_expand_m: 200
+    graph_final_top_k: 100
+    rank_fusion: qwen_ppr_zscore
+    response_mode: flat
+  compiler:
+    project_dir: external/Mathlib4
+    lake_path: /home/simpson561/.elan/bin/lake
+    lean_version: v4.28.0-rc1
+    use_os_sandbox: false
+    max_output_bytes: 1048576
+    operation_retries: 1
+  prompt_template: imo_gemini31pro_graph_top50_free_failure_memory_v1
+  max_model_calls_per_attempt: 32
+  max_query_calls_per_attempt: 8
+  max_compiler_calls_per_attempt: 32
+  stagnation_repeat_limit: null
+  repair_strategy:
+    mode: free_failure_memory
+    failure_memory_repeat_threshold: 2
+    failure_memory_summary_max_states: 3
+    deduplicate_queries_by_state: true
+    block_exact_failed_proofs: true
+  query_top_k: 50
+  compiler_timeout_s: 600
+  attempt_timeout_s: 115200
+  temperature: null
+  top_p: 1.0
+  max_tokens: 65536
+  sampling_top_k: null
+  base_seed: 20260807
+  infrastructure_retries: 0
+  bootstrap_resamples: 10000
+  bootstrap_seed: 20260807
+  systems:
+    - compiler_plus_graph_query

@@ -1,5 +1,4 @@
-"""Prompts used by the prove task. Identical to the formulation used to
-produce the paper's Table 3 numbers.
+"""Prove prompts: paper-compatible templates and revised strict templates.
 
 Four prompts:
 - PROVER_INIT: theorem + retrieved docs -> initial proof attempt.
@@ -93,6 +92,252 @@ Your final code **MUST** begin with the exact, character-for-character original 
 ```lean4
 {lean_code}
 ```
+"""
+
+
+PROOF_INTEGRITY_RULES = """\
+## Non-negotiable Proof-Integrity Rules
+
+These rules are part of the task, not optional style guidance:
+
+1. Prove the supplied target using its hypotheses and existing library results.
+   Do not add an unproved assumption or use the theorem being defined as its
+   own proof. Introducing a binder or hypothesis required by the goal, case
+   analysis, induction, and proof by contradiction are legitimate proof steps.
+2. Never use or introduce `axiom`, `constant`, `opaque`, `unsafe`, `unsound`,
+   `sorry`, or `admit`. Do not hide these constructs in another declaration.
+3. The host owns every top-level declaration. Generate only the tactic body;
+   no new top-level declarations, imports, namespaces, options, or commands.
+4. The supplied prefix, including the target theorem header ending in `:= by`,
+   and the supplied suffix are immutable. The host inserts your generated
+   tactic body between them; you must not copy, rewrite, or close either one.
+5. Output only tactic commands that belong inside the existing `by` proof body,
+   without another outer `by`. Local `have`, `let`, `letI`, `haveI`,
+   `suffices`, and ordinary tactic steps are allowed. If you need a helper
+   result, state and prove it locally with `have` or `suffices`, including a
+   stronger or universally quantified helper when useful. Every helper needs
+   a proof. The `classical` tactic and existing library automation are allowed.
+6. Existing declarations from the supplied Mathlib environment are the only
+   admissible external facts. Search results are hints to existing declarations,
+   not assumptions and not authorization to invent similarly named facts.
+7. Aim to close every goal. If unsuccessful, submit a concrete proof attempt
+   for compiler feedback, without placeholders or trusted-code escape hatches.
+
+The host checks source boundaries and forbidden constructs before compilation;
+Lean checks the proof. A rejected candidate returns compiler-tool feedback to
+the next reflection round and does not count as a successful proof.
+"""
+
+
+FAILURE_MEMORY_GUIDANCE = """\
+## Failure Memory
+
+The host maintains one problem-level memory of deterministic Lean failures in
+this same proof trajectory. Compiler feedback may contain a structured
+`failure_memory` summary. Do not repeat a listed tactic, lemma, declaration,
+exact candidate, or proof modification in the same formal state. If the same
+dead end appears twice, make a materially different local repair, rewrite the
+proof, change the mathematical strategy, or use the available retrieval
+evidence differently. The memory is advisory: it never selects a proof route
+for you and does not authorize changing the theorem or violating proof
+integrity.
+"""
+
+
+FAILURE_MEMORY_GUIDANCE_STRICT = """\
+## Failure Memory
+
+The `failure_memory` feedback records earlier failures in this trajectory.
+Treat a listed tactic or declaration as evidence about its failed application,
+not a global ban on that tool. Corrected arguments, goal shape, instances, or
+local hypotheses can make a new application valid. An unchanged full candidate
+with a cached failure is blocked; submit a revised candidate.
+
+When a failure repeats, identify what has changed that could resolve it. Keep
+useful proof steps; change the local application or choose another strategy
+when the feedback shows a mathematical obstacle. A repeated error alone does
+not establish that the whole strategy is impossible. Memory summaries guide
+repairs; Lean checks the submitted proof.
+"""
+
+
+PROVER_INIT_STRICT = """\
+You are an expert at writing sound Lean 4 proofs. The host will insert exactly
+one generated tactic body into the proof hole below. Solve the stated theorem;
+do not reproduce or edit the surrounding Lean source.
+
+## Exact Immutable Prefix
+
+```lean4
+{proof_prefix}
+```
+
+This prefix already ends in `:= by`. It is context for understanding the goal,
+not text to repeat in your response.
+
+## Exact Immutable Suffix
+
+```lean4
+{proof_suffix}
+```
+
+This suffix is host-owned context and must not be repeated or closed by your
+response.
+
+## Relevant Search Results
+
+{search_results}
+
+Use the search results as hints to declarations that actually exist in the
+supplied Mathlib environment. You may also use other existing Mathlib
+declarations you know, but never invent a declaration or add an assumption.
+Check a result's type, hypotheses, argument order, and conclusion before using
+it. Search rank and informal similarity do not establish applicability.
+Empty search results do not mean the needed fact is absent from Mathlib.
+Any supplied reasoning sketch is a candidate route: adapt it if its steps
+do not fit the formal target or available declarations.
+
+## Proof Construction
+
+Read the exact target and local hypotheses, then choose a proof that fits them.
+Use a direct library application when applicable; otherwise reduce the goal
+with explicit intermediate claims. Match coercions and typeclass assumptions
+at each application. Use local `have` blocks for auxiliary results and ordinary
+Lean tactics for the resulting goals.
+
+{integrity_rules}
+
+{failure_memory_guidance}
+
+## Response Format
+
+First give a concise proof plan. Then output exactly one Lean 4 code block that
+contains only the honest tactic commands to place after the existing `:= by`.
+Return the entire replacement body, including all branches and helper proofs.
+Start outermost tactics at column zero; indent nested blocks consistently.
+Do not include the theorem statement, imports, namespace commands, suffix, or
+an additional outer `by`. Put every helper inside the tactic body with `have`,
+`suffices`, or `let`.
+"""
+
+
+PROVER_REFLECT_STRICT = """\
+You are an expert at repairing sound Lean 4 proofs. The host owns the immutable
+source contract and will insert your revised tactic body into its existing
+`:= by` proof hole.
+
+## Exact Immutable Prefix
+
+```lean4
+{proof_prefix}
+```
+
+## Exact Immutable Suffix
+
+```lean4
+{proof_suffix}
+```
+
+## Previous Failed Tactic Body
+
+```lean4
+{proof}
+```
+
+## Compiler-Tool Feedback
+
+{error_msg}
+
+## Relevant Search Results
+
+{search_results}
+
+Use compiler feedback to choose the next concrete repair. Reported line and
+column numbers refer to the complete assembled file (prefix, body, suffix),
+not line numbers within the body shown above.
+
+Prioritize an early syntax or scope error that could cause later errors.
+For indentation or parser errors, repair the block structure first. For a
+type mismatch, compare the expected and actual types, explicit arguments,
+coercions, and required instances. For remaining goals, prove the displayed
+obligation. For `no goals to be solved`, remove the redundant tactic.
+
+For an unknown identifier, first determine whether it is a local name, a
+namespace-resolution issue, or a library declaration. A failed name does not
+establish that the mathematical fact is absent. Use an applicable known or
+retrieved declaration, or prove the needed fact locally. Library facts outside
+the search results remain available. Check retrieved statements against the
+current goal and hypotheses; a search ranking is not evidence of applicability.
+
+Preserve coherent parts of the proof while repairing the identified obstacle.
+Change strategy if the needed step cannot be justified or the chosen approach
+has stopped making progress. A supplied reasoning sketch is revisable.
+
+{integrity_rules}
+
+{failure_memory_guidance}
+
+## Mandatory Repair of the Previous Attempt
+
+If feedback reports a proof-integrity violation, remove the offending
+construction. Prove any useful helper locally using `have` or `suffices`,
+then use it to finish the original target.
+
+## Response Format
+
+First briefly identify the obstacle and the change that addresses it. Then output exactly
+one Lean 4 code block containing only the repaired tactic commands to place
+after the existing `:= by`. Return the entire replacement body, not a patch
+or only the last failing step. Start outermost tactics at column zero and
+indent nested blocks consistently. Do not repeat the prefix, suffix, theorem header,
+imports, namespace commands, or an additional outer `by`.
+"""
+
+
+GET_QUERY_REFLECT_STRICT = """\
+Generate exactly {num_queries} complementary Mathlib search queries for the
+next proof attempt. These queries supply candidate declarations to a Lean
+prover; they do not execute Lean code.
+
+## Formal Target and Context
+```lean4
+{lean_code}
+```
+
+## Informal Description
+{informal_statement}
+
+## Previous Failed Tactic Body
+```lean4
+{proof}
+```
+
+## Compiler Feedback
+{error_msg}
+
+Find the mathematical obligation or missing API behind the current obstacle.
+For a library-name error, describe the intended mathematical fact in natural
+language, including relevant hypotheses and the type of objects. Check whether
+the unknown name is instead a local variable, a namespace issue, or a result
+of an earlier syntax error. A local-name or indentation error itself does not
+require a missing library lemma; search for facts supporting the intended next
+proof step in that case.
+
+For a type mismatch, seek a version of the fact with the actual domains,
+codomains, assumptions, and coercions. For an unsolved goal, describe that goal
+and the hypotheses available to discharge it. Include a definition or bridge
+lemma when it would connect the available facts to the goal.
+
+Each query should express a distinct useful fact or alternative approach,
+avoiding repeated paraphrases of one guessed name. Give natural-language descriptions; add
+an identifier only when it helps disambiguate a known declaration. Explicitly
+say when searching for a definition. Use only the supplied context, not an
+assumed benchmark answer. A previous failed application does not make every
+use of that lemma invalid.
+
+Return exactly one JSON object in a json code block, with no other text:
+{{"queries": ["natural-language query", "..."]}}
+The queries array must contain exactly {num_queries} nonempty strings.
 """
 
 

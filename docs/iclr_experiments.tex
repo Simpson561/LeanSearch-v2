@@ -1,0 +1,178 @@
+\section{Experiments}
+\label{sec:exp}
+
+We evaluate \METHODNAME{} against baselines on both retrieval tasks and downstream proving tasks, both using the most recent benchmarks.
+We study the retrieval mechanism first, then evaluate its downstream effect with and without Failure Memory.
+
+\subsection{Retrieval Benchmarks}
+\label{sec:exp:retrieval}
+
+We evaluate standard mode on MathlibQR and reasoning mode on MathlibMPR, following the benchmark definitions and metrics of LeanSearch v2 \citep{leansearchv2}. MathlibQR contains six kinds of natural-language queries paired with a single target declaration. We use its fair subset of 810 queries over 171 target declarations shared by all compared systems, and report nDCG@$k$ for $k\in\{1,5,10,50\}$ and Recall@$k$ for $k\in\{10,50,100\}$. MathlibMPR contains 69 research-level Mathlib theorems with grouped premises and alternative proof routings. Recall@$k$ (group) measures the fraction of premise groups hit by the top-$k$ results, while Covered@$k$ measures whether the retrieved set contains every group in at least one complete proof routing. We report both metrics for $k\in\{5,10,20,30,50\}$.
+
+On MathlibQR, we compare LeanSearch v2 (standard mode) with \METHODNAME{} (standard mode) in the same local evaluation pipeline. On MathlibMPR, we run LeanSearch v2 (reasoning mode) and \METHODNAME{} (reasoning mode) with Gemini 3.1 Pro and Claude Sonnet 5, then average each metric across the two backbone models.
+
+% Local rows: artifacts/mathlibqr_local_paper_style_graph/summary.json
+% Prior baselines: LeanSearch v2, arXiv:2605.13137v2, Table 1.
+\begin{table*}[htbp]
+  \centering
+  \caption{Query-to-declaration retrieval on the 810-query fair subset of MathlibQR. LeanExplore and LeanFinder are quoted from \citet{leansearchv2}.}
+  \label{tab:mathlibqr}
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{lcccccc}
+    \toprule
+    & \multicolumn{3}{c}{nDCG@$k$} & \multicolumn{3}{c}{Recall@$k$} \\
+    \cmidrule(lr){2-4}\cmidrule(lr){5-7}
+    Method & 1 & 5 & 10 & 10 & 50 & 100 \\
+    \midrule
+    LeanExplore & 0.246 & 0.358 & 0.393 & 0.569 & 0.743 & 0.789 \\
+    LeanFinder & 0.370 & 0.514 & 0.533 & 0.698 & 0.824 & 0.875 \\
+    \midrule
+    LeanSearch v2 (standard mode) & 0.472 & 0.596 & 0.616 & 0.765 & 0.821 & 0.827 \\
+    \METHODNAME{} (standard mode) & \textbf{0.473} & \textbf{0.604} & \textbf{0.629} & \textbf{0.794} & \textbf{0.899} & \textbf{0.947} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+Table~\ref{tab:mathlibqr} shows a consistent gain from graph retrieval at every measured cutoff. The largest improvement of \METHODNAME{} shows in the deeper cutoffs, with nDCG@$50$ increases by $0.023$, Recall@$50$ by $0.078$, and Recall@$100$ by $0.120$. This pattern matches the intended role of graph propagation. Semantic retrieval identifies precise anchors, and graph expansion recovers additional declarations connected through formal dependencies without displacing the strongest top-ranked match.
+
+% Gemini rows:
+%   artifacts/mathlibmpr_gemini31pro_high_standard_filter30_parallel3_full69_20260806/summary.json
+%   artifacts/mathlibmpr_gemini31pro_high_graph_rankfusion_filter30_parallel3_full69_20260806/summary.json
+% Claude rows:
+%   artifacts/mathlibmpr_sonnet5_reasoning_standard_filter30_budget2_thinking128k_parallel2_full69_20260804_retry1/summary.json
+%   artifacts/mathlibmpr_sonnet5_reasoning_graph_rankfusion_filter30_budget2_thinking128k_parallel2_full69_20260803/summary.json
+% Prior baselines: LeanSearch v2, arXiv:2605.13137v2, Table 2.
+
+\clearpage
+
+\begin{table*}[htbp]
+  \centering
+  \caption{Global premise retrieval on MathlibMPR. Numbers are percentages. The two evaluated method rows are arithmetic means over Gemini 3.1 Pro and Claude Sonnet 5. Prior-baseline rows are quoted from LeanSearch v2~\citep{leansearchv2}.}
+  \label{tab:mathlibmpr}
+  \small
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{lccccc@{\hspace{6pt}}ccccc}
+    \toprule
+    & \multicolumn{5}{c}{Recall@$k$ (group)} & \multicolumn{5}{c}{Covered@$k$} \\
+    \cmidrule(lr){2-6}\cmidrule(lr){7-11}
+    Method & 5 & 10 & 20 & 30 & 50 & 5 & 10 & 20 & 30 & 50 \\
+    \midrule
+    INF-X-Retriever & 21.2 & 28.2 & 33.9 & 40.0 & 42.6 & 15.9 & 18.8 & 21.7 & 24.6 & 24.6 \\
+    ReasonIR & 23.9 & 26.9 & 33.3 & 35.6 & 43.8 & 17.4 & 18.8 & 20.3 & 21.7 & 30.4 \\
+    DIVER & 27.7 & 38.0 & 46.6 & 52.8 & 55.0 & 18.8 & 24.6 & 29.0 & 33.3 & 37.7 \\
+    \midrule
+    ReProver & 3.0 & 5.5 & 7.6 & 8.8 & 10.3 & 0.0 & 1.4 & 2.9 & 4.3 & 4.3 \\
+    LeanPremise & 4.1 & 4.8 & 8.0 & 9.9 & 11.5 & 1.4 & 1.4 & 4.3 & 4.3 & 5.8 \\
+    LeanStateSearch & 6.5 & 9.3 & 12.5 & 16.0 & 20.0 & 2.9 & 2.9 & 7.2 & 10.1 & 13.0 \\
+    \midrule
+    LeanSearch v2 (reasoning mode) & 36.4 & \textbf{48.2} & 55.5 & 57.8 & 58.2 & 22.5 & 29.7 & 39.1 & 41.3 & 41.3 \\
+    \METHODNAME{} (reasoning mode) & \textbf{37.9} & 47.0 & \textbf{56.8} & \textbf{57.9} & \textbf{58.3} & \textbf{23.9} & \textbf{31.9} & \textbf{42.8} & \textbf{43.5} & \textbf{44.2} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+In \autoref{tab:mathlibmpr}, \METHODNAME{} also improves group recall at four of five cutoffs, with the exception of Recall@$10$, where it scores $47.0$ against $48.2$. The larger and more consistent gain appears in complete-route coverage: Covered@$k$ increases at every cutoff, including $39.1$ to $42.8$ at $k=20$ and $41.3$ to $44.2$ at $k=50$. Graph expansion therefore contributes most clearly when success requires assembling several mutually compatible premises, rather than finding one additional group near the head of the ranking.
+
+\subsection{End-to-End Theorem Proving}
+\label{sec:exp:proving}
+
+We evaluate FATE-H~\citep{fate}, MathlibMPR-Prop~\citep{leansearchv2}, and the Basic and Advanced sets of Lean-IMO-Bench~\citep{kung2026leap}. FATE-H contains 100 graduate-level algebra problems, MathlibMPR-Prop contains the 50 propositions from MathlibMPR that admit a uniform tactic-mode interface, and Lean-IMO-Bench contains 30 Basic and 30 Advanced Olympiad problems. Gemini 3.1 Pro is the prover backbone in every experiment. Within each benchmark, the prover prompt, verifier, action budget, and model settings are fixed across retrieval conditions.
+
+The five retrieval conditions are no retrieval, LeanSearch v2 and \METHODNAME{} in standard mode, and LeanSearch v2 and \METHODNAME{} in reasoning mode. Each condition is evaluated with Failure Memory disabled and enabled. In our harness, a retrieval action produces five queries from the current theorem, proof candidate, and Lean diagnostic, and each query retrieves up to 50 declarations.
+
+% No-memory FATE-H: artifacts/fate_h_gemini31pro_high_a2_table3_20260819/analysis.json
+\begin{table*}[htbp]
+  \centering
+  \caption{Proving results on FATE-H. Relative cost is the full-budget API cost normalized by no retrieval in the same row group.}
+  \label{tab:proving-fate}
+  \small
+  \setlength{\tabcolsep}{10pt}
+  \begin{tabular}{lcccc}
+    \toprule
+    Retrieval condition & pass@$8$ & pass@$16$ & pass@$32$ & Relative cost \\
+    \midrule
+    \rowcolor{gray!15}\multicolumn{5}{l}{\textsc{w/o Failure Memory}} \\
+    No retrieval & 31 & 38 & 48 & $1.00\times$ \\
+    LeanSearch v2 (standard mode) & 52 & 61 & 71 & $0.86\times$ \\
+    \METHODNAME{} (standard mode) & 59 & 65 & 69 & $0.82\times$ \\
+    LeanSearch v2 (reasoning mode) & 51 & 61 & 71 & $1.29\times$ \\
+    \METHODNAME{} (reasoning mode) & 54 & 62 & 72 & $1.25\times$ \\
+    \midrule
+    \rowcolor{gray!15}\multicolumn{5}{l}{\textsc{w/ Failure Memory}} \\
+    No retrieval & -- & -- & -- & -- \\
+    LeanSearch v2 (standard mode) & -- & -- & -- & -- \\
+    \METHODNAME{} (standard mode) & -- & -- & -- & -- \\
+    LeanSearch v2 (reasoning mode) & -- & -- & -- & -- \\
+    \METHODNAME{} (reasoning mode) & -- & -- & -- & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+% No-memory MathlibMPR-Prop: docs/failure_memory_baseline_exact_corrected_reference_20260829.md
+% Failure-memory MathlibMPR-Prop:
+% artifacts/mathlibmpr_prop_gemini31pro_high_failure_memory_paper_raw_32_8_20260828/*/summary.json
+\begin{table*}[htbp]
+  \centering
+  \caption{Proving results on MathlibMPR-Prop. Relative cost is the full-budget API cost normalized by no retrieval in the same row group.}
+  \label{tab:proving-mpr}
+  \small
+  \setlength{\tabcolsep}{10pt}
+  \begin{tabular}{lcccc}
+    \toprule
+    Retrieval condition & pass@$8$ & pass@$16$ & pass@$32$ & Relative cost \\
+    \midrule
+    \rowcolor{gray!15}\multicolumn{5}{l}{\textsc{w/o Failure Memory}} \\
+    No retrieval & 14 & 17 & 23 & $1.00\times$ \\
+    LeanSearch v2 (standard mode) & 29 & 35 & 37 & $0.75\times$ \\
+    \METHODNAME{} (standard mode) & 33 & 38 & 39 & $0.61\times$ \\
+    LeanSearch v2 (reasoning mode) & 34 & 37 & 37 & $1.02\times$ \\
+    \METHODNAME{} (reasoning mode) & 31 & 35 & 37 & $1.11\times$ \\
+    \midrule
+    \rowcolor{gray!15}\multicolumn{5}{l}{\textsc{w/ Failure Memory}} \\
+    No retrieval & 16 & 20 & 25 & $1.00\times$ \\
+    LeanSearch v2 (standard mode) & 33 & 35 & 37 & $0.69\times$ \\
+    \METHODNAME{} (standard mode) & 31 & 35 & 39 & $0.63\times$ \\
+    LeanSearch v2 (reasoning mode) & 34 & 36 & 38 & $0.93\times$ \\
+    \METHODNAME{} (reasoning mode) & -- & -- & -- & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+% Lean-IMO-Bench:
+% docs/imo_basic_gemini31pro_a2_graph_leansearch_compiler_only_20260808_zh.md
+% docs/imo_advanced_gemini31pro_a2_three_systems_20260809_zh.md
+\begin{table*}[htbp]
+  \centering
+  \caption{Proving results on Lean-IMO-Bench. Relative cost is the full-budget API cost normalized by no retrieval in the same benchmark and row group. The completed Basic result without Failure Memory has no protocol-matched no-retrieval cost, so its relative cost is left blank.}
+  \label{tab:proving-imo}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lcccccccc}
+    \toprule
+    Retrieval condition & \multicolumn{4}{c}{Basic ($n=30$)} & \multicolumn{4}{c}{Advanced ($n=30$)} \\
+    \cmidrule(lr){2-5}\cmidrule(lr){6-9}
+    & pass@$8$ & pass@$16$ & pass@$32$ & Rel. cost & pass@$8$ & pass@$16$ & pass@$32$ & Rel. cost \\
+    \midrule
+    \rowcolor{gray!15}\multicolumn{9}{l}{\textsc{w/o Failure Memory}} \\
+    No retrieval & -- & -- & -- & -- & -- & -- & -- & -- \\
+    LeanSearch v2 (standard mode) & -- & -- & -- & -- & -- & -- & -- & -- \\
+    \METHODNAME{} (standard mode) & 4 & 6 & 12 & -- & -- & -- & -- & -- \\
+    LeanSearch v2 (reasoning mode) & -- & -- & -- & -- & -- & -- & -- & -- \\
+    \METHODNAME{} (reasoning mode) & -- & -- & -- & -- & -- & -- & -- & -- \\
+    \midrule
+    \rowcolor{gray!15}\multicolumn{9}{l}{\textsc{w/ Failure Memory}} \\
+    No retrieval & 7 & 8 & 12 & $1.00\times$ & 1 & 3 & 7 & $1.00\times$ \\
+    LeanSearch v2 (standard mode) & 3 & 10 & 14 & $1.20\times$ & 0 & 2 & 5 & $0.83\times$ \\
+    \METHODNAME{} (standard mode) & 5 & 10 & 16 & $1.07\times$ & 0 & 4 & 6 & $0.70\times$ \\
+    LeanSearch v2 (reasoning mode) & -- & -- & -- & -- & -- & -- & -- & -- \\
+    \METHODNAME{} (reasoning mode) & -- & -- & -- & -- & -- & -- & -- & -- \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+Tables~\ref{tab:proving-fate}--\ref{tab:proving-imo} expose both early proof discovery and final coverage. On FATE-H without Failure Memory, \METHODNAME{} (standard mode) improves over LeanSearch v2 from $52$ to $59$ at pass@$8$ and from $61$ to $65$ at pass@$16$, while using $0.82\times$ the no-retrieval cost instead of $0.86\times$. LeanSearch v2 recovers two more problems by pass@$32$. In reasoning mode, \METHODNAME{} leads by $3$, $1$, and $1$ problems at the three cutoffs and costs $1.25\times$, compared with $1.29\times$ for LeanSearch v2. The graph mechanism therefore improves the early search trajectory in both modes and retains a final advantage in reasoning mode.
+
+On MathlibMPR-Prop without Failure Memory, \METHODNAME{} (standard mode) solves $33/38/39$ problems, compared with $29/35/37$ for LeanSearch v2, while reducing relative cost from $0.75\times$ to $0.61\times$. This is the clearest joint accuracy--cost gain. The reasoning-mode result is different: both methods reach $37$ problems, but \METHODNAME{} is behind at the two earlier cutoffs and costs $1.11\times$ rather than $1.02\times$. With Failure Memory, \METHODNAME{} (standard mode) reaches two more final solutions than LeanSearch v2 at $0.63\times$ versus $0.69\times$ relative cost, although LeanSearch v2 finds two more solutions by pass@$8$.
+
+On Lean-IMO Basic with Failure Memory, \METHODNAME{} (standard mode) reaches $16/30$ at pass@$32$, compared with $14/30$ for LeanSearch v2 and $12/30$ without retrieval. Its relative cost is $1.07\times$, below LeanSearch v2 at $1.20\times$. On the Advanced set, \METHODNAME{} reaches $6/30$ at $0.70\times$ cost, compared with $5/30$ at $0.83\times$ for LeanSearch v2; no retrieval remains higher at $7/30$. Failure Memory has a mixed cost profile across the completed matched cells. On MathlibMPR-Prop, it leaves the pass@$32$ score unchanged for both standard-mode retrievers while increasing their absolute costs by $6\%$ for LeanSearch v2 and $19\%$ for \METHODNAME{}. On Lean-IMO Basic, it raises \METHODNAME{} from $12$ to $16$ final solutions and increases cost by $1.69\times$. These results place Failure Memory as a secondary loop-level tradeoff, while the standard-mode graph retriever supplies the most consistent accuracy--cost improvement.

@@ -1,0 +1,211 @@
+\documentclass[11pt,a4paper]{ctexart}
+
+\usepackage[margin=2.35cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  urlcolor=blue!55!black
+}
+\setlist{nosep,leftmargin=2em}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0.35em}
+
+\title{A2 Lean 证明系统技术报告\\\large 实现内容说明}
+\author{Lean Graph Search Project}
+\date{2026年8月10日}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文仅说明 A2 系统已经实现的技术内容，不讨论正确率、检索指标、费用或实验结论。
+A2 是一个由大语言模型驱动、以 Lean 编译器为验证器的单轨迹证明系统。其核心增量是
+问题级形式化失败记忆：系统从真实编译结果中抽取失败状态，识别重复死路，并将紧凑的
+``不要重复''提示返回给同一对话轨迹，同时保持模型对下一步证明、修补或检索行为的自主选择。
+\end{abstract}
+
+\section{系统范围}
+
+A2 接收冻结的 Lean 头部、不可修改的定理陈述及自然语言题面，要求模型生成以
+\texttt{by} 开头的完整证明体。控制器将证明体插入原定理的末尾占位符，并在固定
+Mathlib 工程中编译。一次任务只维护一条连续对话轨迹；完整重写仍属于同一轨迹，
+不会由控制器拆分成多个证明分支，也不会由控制器指定某种修复策略。
+
+系统实现了三个可切换的工具配置：
+\begin{itemize}
+  \item \textbf{Compiler-only：}仅向模型暴露 \texttt{compile\_lean}；
+  \item \textbf{LeanSearch A2：}暴露 \texttt{compile\_lean} 与
+        \texttt{search\_mathlib}，检索后端为标准向量检索与重排；
+  \item \textbf{Graph Search A2：}工具接口与 LeanSearch A2 相同，但
+        \texttt{search\_mathlib} 的后端增加依赖图扩展与分数融合。
+\end{itemize}
+标准检索与图检索对模型使用完全相同的工具名称、参数结构和返回字段，因此后端可以在
+不修改模型工具协议的情况下替换。
+
+\section{模型与工具闭环}
+
+控制器使用原生函数调用组织如下循环：
+\begin{enumerate}
+  \item 模型读取题目、当前对话、检索结果、编译诊断及 A2 失败记忆；
+  \item 模型调用 \texttt{compile\_lean} 提交完整证明，或调用
+        \texttt{search\_mathlib} 查询缺失的声明；
+  \item 控制器执行工具，将结构化结果写回同一对话；
+  \item 若编译失败，则记录形式化失败状态并继续；若通过编译与公理审计，则结束轨迹；
+  \item 达到模型、编译、检索或总墙钟预算时结束任务。
+\end{enumerate}
+
+Gemini 接入层已经实现 Vertex AI 原生工具调用、思考等级传递、token 用量、延迟、
+重试次数、终止原因及 provider metadata 的记录。当前 A2 配置实例使用 Gemini 3.1 Pro
+custom-tools 接口、\texttt{HIGH} 思考等级和 65,536 的最大输出 token；温度不显式覆盖，
+Google Web Search 关闭。模型若返回了不完整的工具参数，原始返回会写入审计事件，
+而重放进下一轮的消息会被安全净化，避免损坏后续工具调用解析。
+
+\section{Lean 编译与证明完整性检查}
+
+\texttt{compile\_lean} 只接受一个字段：完整的 \texttt{proof} 字符串。编译层已经实现：
+\begin{itemize}
+  \item 只替换定理末尾精确的 \texttt{:= sorry}，不允许模型修改头部或定理陈述；
+  \item 要求候选证明以 \texttt{by} 开头；
+  \item 词法级拒绝 \texttt{sorry}、\texttt{admit}、\texttt{axiom}、
+        \texttt{unsafe}、新定义、新定理及命令注入等绕过方式；
+  \item 在冻结的 Lean 4.28.0-rc1 与 Mathlib 工程中执行编译，返回规范化的行列号、
+        错误信息、退出状态、超时和失败类型；
+  \item 在成功候选后执行 \texttt{\#print axioms} 语义审计，只允许预设的标准公理依赖；
+  \item 对相同证明缓存稳定的成功、证明错误和拒绝结果，但不缓存暂态基础设施故障；
+  \item 对编译超时、输出上限、进程清理和基础设施错误进行单独分类。
+\end{itemize}
+
+模型可见的单次编译诊断限制为 4,000 字符；过长诊断保留开头与修复相关的尾部。
+完整编译结果仍保存在轨迹事件中，不因上下文压缩而丢失。
+
+\section{A2 问题级形式化失败记忆}
+
+\subsection{失败状态表示}
+
+每次稳定的证明失败或安全拒绝都会被转换为形式化失败状态。该状态包含：
+\begin{itemize}
+  \item 主错误类别与规范化错误文本；
+  \item 未解决目标及关键局部上下文；
+  \item 出错位置附近的证明代码片段；
+  \item 推断出的失败 tactic；
+  \item 编译诊断中出现的失败声明名；
+  \item 完整形式快照，以及由上述材料计算的 SHA-256 状态指纹。
+\end{itemize}
+
+系统同时记录从前一个候选到当前候选的失败修改，包括编辑类型、行相似度、失败 tactic、
+失败声明、代码片段、证明哈希和动作指纹。编辑类型由候选差异分类器产生，可表示局部修改、
+实质性修订或完整重写。
+
+\subsection{重复死路提示}
+
+失败记忆按状态指纹聚合观测。当同一形式状态出现次数达到配置阈值时，系统生成紧凑摘要，
+列出最近的错误、目标和失败动作，并加入 ``不要重复同一 tactic、引理、声明或修改'' 的
+建议。该提示是 advisory memory：它不选择下一条证明路线，也不强制局部修补或整体重写。
+
+当前配置实例的重复阈值为 2，最多在一次提示中展示 3 个重复状态。系统持续保存当前候选、
+最佳形式进展候选、最近编译反馈以及全部失败状态，以便在任务结束后审计。
+
+\subsection{冗余动作抑制}
+
+A2 已实现两类确定性去重：
+\begin{itemize}
+  \item \textbf{相同失败证明阻断：}若完全相同的证明已有稳定失败结果，则不再次启动 Lean，
+        直接返回缓存的失败指纹和修改信息；
+  \item \textbf{同状态重复查询抑制：}将当前证明状态指纹与规范化查询组成缓存键；相同状态下
+        的相同查询直接复用已有检索结果，不消耗新的后端检索调用。
+\end{itemize}
+两类去重都会写入独立事件，并在任务级失败记忆摘要中累计计数。
+
+\section{检索实现}
+
+\subsection{标准 LeanSearch 后端}
+
+标准后端使用 Qwen3-Embedding-8B 生成查询向量，在本地 cuVS CAGRA 索引中召回候选，
+再由 Qwen3-Reranker-8B 进行交叉编码重排。模型接收的每条结果包括声明名、模块、声明类型、
+Lean signature/type、自然语言名称与描述、距离及排序元数据。
+
+\subsection{Graph Search 后端}
+
+Graph Search 在相同的前 50 个语义候选上构造个性化 PageRank 种子，通过冻结的 Mathlib
+声明依赖图扩展最多 200 个图候选，对语义候选与图候选的并集重新运行 Qwen reranker，
+并形成最多 100 条内部排序结果。当前依赖图配置只启用正向 dependency 边；reverse
+dependency、same-module、semantic-kNN 和 co-premise 边权均为零。
+
+最终排序实现了 Qwen/PPR z-score 融合：
+\[
+  s_{\mathrm{fusion}}(d)
+  = s_{\mathrm{Qwen}}(d)
+  + 0.005\,z\!\left(s_{\mathrm{PPR}}(d)\right),
+\]
+其中 PPR 分数在单个查询的候选集合内标准化。工具以 flat 模式向模型返回融合排序的
+前 50 条，而 100 条内部结果只用于后端候选排序。
+
+\subsection{局部图扩展工具}
+
+系统另行实现了可选的 \texttt{graph\_expand} 工具扩展。模型可提供 1--3 个已经知道的
+合法 Mathlib 声明作为 seed，选择 1--2 跳及 10、20 或 50 条结果。工具支持
+prerequisites、concept、generalization 和 bridge 意图，并返回声明、Lean 类型、图排名、
+seed、跳数和关系。该工具只访问冻结的本地图，不触发第二次语义检索；它属于可选 A2
+扩展，并非基础 A2 工具集的必选部分。
+
+\section{上下文管理}
+
+检索结果同时维护 ``模型上下文'' 与 ``完整审计记录'' 两个视图。当前实现默认让最近一次
+\texttt{search\_mathlib} 的全部结果留在模型上下文中；更早的检索响应压缩为声明名、模块和
+kind。查询文本与完整后端响应仍保存在事件及 \texttt{retrieved\_results} 中，并记录压缩前后
+字符数和内容哈希。局部图扩展结果采用同类策略：旧结果保留声明及路径元数据，完整结果留在
+轨迹文件中。
+
+\section{检索时机策略开关}
+
+控制器已实现三种首轮检索策略，均复用相同的 A2 单轨迹与失败记忆：
+\begin{itemize}
+  \item \texttt{legacy}：保持原始自动工具选择；
+  \item \texttt{forced\_first\_query}：首轮只暴露 \texttt{search\_mathlib}，并显式强制
+        调用该工具；后续轮次恢复普通 A2 工具选择；
+  \item \texttt{optional\_gap\_only}：不要求首轮检索；提示模型在已有实质路线时先提交证明，
+        只在识别出具体声明、定义或桥接引理缺口后检索。
+\end{itemize}
+策略名会写入轨迹事件，配置模式也会在运行前进行合法性检查。
+
+\section{预算、运行控制与可复现记录}
+
+当前 A2 配置实例为每题最多 32 次模型调用、32 次 \texttt{compile\_lean} 调用和 8 次
+\texttt{search\_mathlib} 调用，并设置单次编译与整题墙钟超时。每个模型完成都计入模型预算，
+包括未产生合法工具调用的完成；格式错误的编译工具调用也计入编译预算，避免把隐式重采样
+藏在协议之外。
+
+系统为每题记录：冻结配置哈希、问题与样本标识、确定性派生 seed、全部模型消息与 reasoning、
+工具调用、编译结果、检索结果、失败记忆事件、token 用量、重试次数、耗时、最终证明和终止状态。
+运行器支持按已完成题号断点续跑，并区分证明失败、资源限制、配置错误和基础设施错误。
+
+\section{实现内容汇总}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{p{0.27\textwidth}p{0.64\textwidth}}
+\toprule
+模块 & 已实现内容 \\
+\midrule
+证明控制器 & 单轨迹原生工具循环、预算控制、超时、重试、断点续跑 \\
+模型接口 & Gemini Vertex 原生工具调用、HIGH thinking、usage 与元数据记录 \\
+Lean 验证 & 冻结陈述注入、编译诊断、安全词法检查、语义公理审计 \\
+A2 失败记忆 & 状态指纹、失败修改、重复死路摘要、最佳候选与完整审计 \\
+冗余抑制 & 相同失败证明阻断、同证明状态下重复查询复用 \\
+标准检索 & Qwen embedding、cuVS 召回、Qwen reranker、统一 top-50 工具响应 \\
+图检索 & dependency 图扩展、PPR、候选并集重排、Qwen/PPR 分数融合 \\
+可选图工具 & 基于已知声明的 1--2 跳局部图扩展 \\
+上下文管理 & 最新检索全量保留、旧检索压缩、完整结果独立留档 \\
+时机策略 & legacy、首轮强制检索、按具体知识缺口可选检索 \\
+可复现性 & 配置内容寻址、逐题 seed、完整事件流与运行身份记录 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

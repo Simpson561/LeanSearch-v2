@@ -28,15 +28,34 @@ class ProtocolConfig(JsonRecord):
     model: dict[str, Any] = field(default_factory=dict)
     retrieval: dict[str, Any] = field(default_factory=dict)
     compiler: dict[str, Any] = field(default_factory=dict)
+    execution_fingerprint: dict[str, Any] = field(default_factory=dict)
     prompt_template: str = ""
-    max_query_calls_per_attempt: int = 3
-    max_compiler_calls_per_attempt: int = 8
+    # ``None`` means that the tool has no per-attempt call-count limit.  The
+    # enclosing ``attempt_timeout_s`` still provides a hard wall-clock bound.
+    max_query_calls_per_attempt: int | None = 3
+    max_compiler_calls_per_attempt: int | None = 8
+    # Counts every provider completion, including retries after a response with
+    # no tool call. This is the model-side budget used for fair repair A/Bs.
+    max_model_calls_per_attempt: int | None = None
+    # Optional Stage-2 budget for completions that are not valid retrieval-only
+    # actions.  A completion containing compile_lean, an unavailable/malformed
+    # tool call, or no tool call consumes this budget.  Valid search/result-view
+    # completions still consume max_model_calls_per_attempt.
+    max_proof_model_calls_per_attempt: int | None = None
+    # Stop an attempt after this many consecutive identical deterministic
+    # proof/compiler failures. ``None`` preserves the historical behavior.
+    stagnation_repeat_limit: int | None = None
+    # Optional host-side policy for turning existing compile_lean results into
+    # structured repair feedback. Empty or mode=free preserves prior behavior.
+    repair_strategy: dict[str, Any] = field(default_factory=dict)
     query_top_k: int = 10
     compiler_timeout_s: float = 60.0
     attempt_timeout_s: float = 600.0
     temperature: float = 0.6
     top_p: float = 0.95
-    max_tokens: int = 8192
+    # ``None`` omits the OpenAI-compatible request field, allowing the serving
+    # backend to use the remaining model context as its generation ceiling.
+    max_tokens: int | None = 8192
     sampling_top_k: int | None = None
     base_seed: int = 0
     infrastructure_retries: int = 2
@@ -47,6 +66,178 @@ class ProtocolConfig(JsonRecord):
         "compiler_plus_standard_query",
         "compiler_plus_graph_query",
     )
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        # Preserve the canonical hashes of every protocol created before the
+        # Stage-2 proof-call budget existed.  The field becomes hash material
+        # only when an experiment explicitly enables it.
+        if self.max_proof_model_calls_per_attempt is None:
+            data.pop("max_proof_model_calls_per_attempt")
+        return data
+
+    def __post_init__(self) -> None:
+        optional_nonnegative_ints = {
+            "max_query_calls_per_attempt": self.max_query_calls_per_attempt,
+            "max_compiler_calls_per_attempt": self.max_compiler_calls_per_attempt,
+            "max_model_calls_per_attempt": self.max_model_calls_per_attempt,
+            "max_proof_model_calls_per_attempt": self.max_proof_model_calls_per_attempt,
+        }
+        for name, value in optional_nonnegative_ints.items():
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"{name} must be null or a non-negative integer")
+        if self.stagnation_repeat_limit is not None and (
+            type(self.stagnation_repeat_limit) is not int
+            or self.stagnation_repeat_limit < 2
+        ):
+            raise ValueError(
+                "stagnation_repeat_limit must be null or an integer >= 2"
+            )
+        nonnegative_ints = {"infrastructure_retries": self.infrastructure_retries}
+        for name, value in nonnegative_ints.items():
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        positive_ints = {
+            "query_top_k": self.query_top_k,
+            "bootstrap_resamples": self.bootstrap_resamples,
+        }
+        for name, value in positive_ints.items():
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.max_tokens is not None and (
+            type(self.max_tokens) is not int or self.max_tokens < 1
+        ):
+            raise ValueError("max_tokens must be null or a positive integer")
+        if not isinstance(self.repair_strategy, dict):
+            raise ValueError("repair_strategy must be a mapping")
+        allowed_repair_keys = {
+            "mode",
+            "same_error_repeat_limit",
+            "max_compiler_calls_per_route",
+            "max_routes",
+            "reset_context_on_route_switch",
+            "initial_routes",
+            "no_progress_demote_after",
+            "route_similarity_threshold",
+            "restore_best_after_no_progress",
+            "deduplicate_queries_by_state",
+            "failure_memory_repeat_threshold",
+            "failure_memory_summary_max_states",
+            "block_exact_failed_proofs",
+        }
+        unknown_repair_keys = set(self.repair_strategy) - allowed_repair_keys
+        if unknown_repair_keys:
+            raise ValueError(
+                "unknown repair_strategy keys: "
+                + ", ".join(sorted(unknown_repair_keys))
+            )
+        repair_mode = str(self.repair_strategy.get("mode", "free"))
+        if repair_mode not in {
+            "free",
+            "structured",
+            "free_multiroute",
+            "free_failure_memory",
+        }:
+            raise ValueError(
+                "repair_strategy.mode must be free, structured, free_multiroute, "
+                "or free_failure_memory"
+            )
+        if repair_mode == "structured":
+            for name, default, minimum in (
+                ("same_error_repeat_limit", 2, 2),
+                ("max_compiler_calls_per_route", 8, 1),
+                ("max_routes", 4, 1),
+            ):
+                value = self.repair_strategy.get(name, default)
+                if type(value) is not int or value < minimum:
+                    raise ValueError(
+                        f"repair_strategy.{name} must be an integer >= {minimum}"
+                    )
+            reset_context = self.repair_strategy.get(
+                "reset_context_on_route_switch", True
+            )
+            if type(reset_context) is not bool:
+                raise ValueError(
+                    "repair_strategy.reset_context_on_route_switch must be a bool"
+                )
+        if repair_mode == "free_multiroute":
+            for name, default, minimum in (
+                ("initial_routes", 4, 2),
+                ("no_progress_demote_after", 2, 1),
+            ):
+                value = self.repair_strategy.get(name, default)
+                if type(value) is not int or value < minimum:
+                    raise ValueError(
+                        f"repair_strategy.{name} must be an integer >= {minimum}"
+                    )
+            similarity = self.repair_strategy.get(
+                "route_similarity_threshold", 0.70
+            )
+            if (
+                isinstance(similarity, bool)
+                or not isinstance(similarity, (int, float))
+                or not 0.0 < float(similarity) < 1.0
+            ):
+                raise ValueError(
+                    "repair_strategy.route_similarity_threshold must be in (0, 1)"
+                )
+            for name, default in (
+                ("restore_best_after_no_progress", True),
+                ("deduplicate_queries_by_state", True),
+            ):
+                value = self.repair_strategy.get(name, default)
+                if type(value) is not bool:
+                    raise ValueError(f"repair_strategy.{name} must be a bool")
+        if repair_mode == "free_failure_memory":
+            for name, default, minimum in (
+                ("failure_memory_repeat_threshold", 2, 2),
+                ("failure_memory_summary_max_states", 3, 1),
+            ):
+                value = self.repair_strategy.get(name, default)
+                if type(value) is not int or value < minimum:
+                    raise ValueError(
+                        f"repair_strategy.{name} must be an integer >= {minimum}"
+                    )
+            for name, default in (
+                ("deduplicate_queries_by_state", True),
+                ("block_exact_failed_proofs", True),
+            ):
+                value = self.repair_strategy.get(name, default)
+                if type(value) is not bool:
+                    raise ValueError(f"repair_strategy.{name} must be a bool")
+        for section_name, section in (
+            ("model", self.model),
+            ("retrieval", self.retrieval),
+            ("compiler", self.compiler),
+        ):
+            if "operation_retries" not in section:
+                continue
+            retries = section["operation_retries"]
+            if type(retries) is not int or retries < 0:
+                raise ValueError(
+                    f"{section_name}.operation_retries must be a non-negative integer"
+                )
+        initial_search_policy = self.model.get("initial_search_policy", "legacy")
+        if initial_search_policy not in {
+            "legacy",
+            "forced_first_query",
+            "optional_gap_only",
+        }:
+            raise ValueError(
+                "model.initial_search_policy must be legacy, forced_first_query, "
+                "or optional_gap_only"
+            )
+        retrieval_context_policy = self.model.get(
+            "retrieval_context_policy", "legacy"
+        )
+        if retrieval_context_policy not in {
+            "legacy",
+            "indexed_adopted_failed",
+        }:
+            raise ValueError(
+                "model.retrieval_context_policy must be legacy or "
+                "indexed_adopted_failed"
+            )
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ProtocolConfig":
@@ -72,6 +263,7 @@ COMPILER_FAILURE_KINDS = {
     "proof",
     "rejected",
     "timeout",
+    "resource",
     "configuration",
     "infrastructure",
 }
@@ -113,6 +305,20 @@ class QueryToolResult(JsonRecord):
     results: list[dict[str, Any]]
     elapsed_s: float
     error: str | None = None
+    operation_retries: int = 0
+    failure_kind: str = "none"
+
+    def __post_init__(self) -> None:
+        if self.failure_kind not in {"none", "validation", "infrastructure"}:
+            raise ValueError(
+                "query failure_kind must be none, validation, or infrastructure"
+            )
+        if type(self.operation_retries) is not int or self.operation_retries < 0:
+            raise ValueError("query operation_retries must be a non-negative integer")
+        if self.error is None and self.failure_kind != "none":
+            raise ValueError("successful query result must have failure_kind='none'")
+        if self.error is not None and self.failure_kind == "none":
+            raise ValueError("failed query result must classify failure_kind")
 
 
 @dataclass(frozen=True)

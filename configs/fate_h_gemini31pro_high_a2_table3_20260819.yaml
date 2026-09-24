@@ -1,0 +1,85 @@
+# Frozen FATE-H full-100 modified Table-3 experiment, 2026-08-19.
+# Proof-stage budget follows A2-optional-40.  The selected adaptive reasoning
+# cells override search/filter to 50/50 in the runner.
+
+paths:
+  cuvs_db: /data2/Simpson/lean_graph_search/LeanSearch-v2/data/cuvs/mathlib-v4.28.0-rc1
+
+models:
+  embedder: /data2/Simpson/models/Qwen3-Embedding-8B
+  reranker: /data2/Simpson/models/Qwen3-Reranker-8B
+
+serve:
+  num_gpus: 2
+  gpu_memory_utilization: 0.9
+  device_policy: multi_gpu
+  max_rerank_batch_size: 8
+  max_concurrent_requests: 2
+  request_queue_enabled: true
+  embedding_dtype: bfloat16
+
+retriever:
+  url: http://127.0.0.1:18003
+  timeout_s: 600
+
+llm:
+  gemini31pro_vertex:
+    provider: gemini_vertex
+    project_id: brcl-cstm-r-seas-cs-alpha
+    region: global
+    model: gemini-3.1-pro-preview-customtools
+    credentials_file: /home/simpson561/.config/gcloud/application_default_credentials.json
+    thinking_level: HIGH
+    enable_google_search: false
+    top_p: 1.0
+    max_tokens: 65536
+    seed: 20260806
+    timeout_s: 3600
+    max_retries: 3
+
+reasoning:
+  search_top_k: 30
+  filter_max_docs: 30
+  output_top_k: 100
+  big_loop: 3
+  branch_budget: 2
+  parallelism: 3
+  sketch_llm: gemini31pro_vertex
+  filter_llm: gemini31pro_vertex
+  judge_llm: gemini31pro_vertex
+
+prove:
+  prover_llm: gemini31pro_vertex
+  query_llm: gemini31pro_vertex
+  parallelism: 3
+  strict_integrity: false
+  max_model_calls: 40
+  max_query_calls: 8
+  max_compiler_calls: 32
+  num_queries_per_action: 5
+  standard_search_top_k: 50
+  compiler_timeout_s: 600
+  attempt_timeout_s: 115200
+
+graph:
+  graph_augment: true
+  artifact_dir: /data2/Simpson/lean_graph_search/LeanSearch-v2/artifacts/graph_standard_real/jixia_merged_graph_dep_only
+  graph_edge_profile: dep_only
+  initial_top_n: 50
+  graph_expand_m: 200
+  final_top_k: 100
+  preserve_standard_top_k: 0
+  graph_only_slots_after_preserved: 0
+  restart_probability: 0.15
+  max_iterations: 50
+  tolerance: 1.0e-6
+  rerank_graph_union: true
+  reranker_required: true
+  rank_fusion: qwen_ppr_zscore
+  ppr_zscore_weight: 0.005
+  edge_weights:
+    dep: 1.0
+    rev_dep: 0.0
+    same_module: 0.0
+    semantic_knn: 0.0
+    co_premise: 0.0

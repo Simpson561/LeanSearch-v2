@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -94,6 +96,30 @@ class AtomicArtifactStoreTests(unittest.TestCase):
             store = AtomicArtifactStore(tmp)
             with self.assertRaisesRegex(ValueError, "outside"):
                 store.write_json("../escaped.json", {})
+
+    def test_exclusive_json_publish_is_atomic_and_never_overwrites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = AtomicArtifactStore(tmp)
+            barrier = threading.Barrier(2)
+
+            def publish(value: int) -> tuple[str, int]:
+                barrier.wait(timeout=2)
+                try:
+                    store.write_json_exclusive("terminal.json", {"value": value})
+                except FileExistsError:
+                    return "conflict", value
+                return "published", value
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                outcomes = list(executor.map(publish, (1, 2)))
+
+            self.assertEqual(
+                sorted(status for status, _value in outcomes),
+                ["conflict", "published"],
+            )
+            winner = next(value for status, value in outcomes if status == "published")
+            self.assertEqual(store.read_json("terminal.json"), {"value": winner})
+            self.assertEqual(list(Path(tmp).glob(".terminal.json.*.tmp")), [])
 
 
 class TrajectoryStoreTests(unittest.TestCase):

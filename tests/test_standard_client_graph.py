@@ -46,7 +46,7 @@ class _FakeAsyncClient:
 
 
 class StandardClientGraphTests(unittest.TestCase):
-    def test_default_request_body_does_not_include_graph_fields(self) -> None:
+    def test_default_request_explicitly_disables_graph_augmentation(self) -> None:
         async def run() -> None:
             client = StandardClient(url="http://example.test", timeout=1)
             await client.search_batch(["query"], top_k=5)
@@ -56,7 +56,12 @@ class StandardClientGraphTests(unittest.TestCase):
 
         self.assertEqual(
             _FakeAsyncClient.last_json,
-            {"query": ["query"], "num_results": 5, "rerank": True},
+            {
+                "query": ["query"],
+                "num_results": 5,
+                "rerank": True,
+                "graph_augment": False,
+            },
         )
 
     def test_graph_request_body_includes_opt_in_fields(self) -> None:

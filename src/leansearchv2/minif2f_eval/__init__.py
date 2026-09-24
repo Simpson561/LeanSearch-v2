@@ -1,7 +1,12 @@
 """CPU-only building blocks for the staged MiniF2F tool evaluation."""
 
 from .artifacts import AtomicArtifactStore, TrajectoryStore, canonical_json_hash
-from .benchmark import dataset_manifest, load_minif2f
+from .benchmark import (
+    dataset_manifest,
+    load_minif2f,
+    split_source_attestation,
+    validation_manifest,
+)
 from .compiler import (
     LeanInteractCompiler,
     SubprocessLeanCompiler,
@@ -16,6 +21,31 @@ from .metrics import (
     pass_at_k,
     textual_retrieved_usage,
 )
+from .model import NativeToolCall, QwenCompletion, QwenToolClient
+from .retrieval import (
+    LeanSearchQueryTool,
+    format_retrieval_context,
+    tool_definition,
+    validate_local_retriever_url,
+)
+from .runner import (
+    STAGES,
+    SYSTEMS,
+    FreezeGateError,
+    IncompleteStageError,
+    StageContractError,
+    StageSpec,
+    analyze_saved_stage,
+    build_prefreeze_audit,
+    freeze_test_config,
+    load_frozen_test_config,
+    protocol_hash,
+    run_stage,
+    stage_spec,
+    summarize_stage,
+    write_analysis_artifacts,
+    write_protocol_artifact,
+)
 from .schema import (
     CompilerResult,
     MiniF2FProblem,
@@ -24,27 +54,55 @@ from .schema import (
     TrajectoryRecord,
     record_key,
 )
+from .trajectory import AttemptRunner, sample_seed
 
 __all__ = [
     "CompilerResult",
+    "AttemptRunner",
     "MiniF2FProblem",
+    "NativeToolCall",
     "ProtocolConfig",
     "QueryToolResult",
+    "QwenCompletion",
+    "QwenToolClient",
     "TrajectoryRecord",
     "AtomicArtifactStore",
+    "FreezeGateError",
+    "IncompleteStageError",
     "TrajectoryStore",
     "LeanInteractCompiler",
+    "LeanSearchQueryTool",
     "SubprocessLeanCompiler",
+    "StageContractError",
+    "StageSpec",
+    "STAGES",
+    "SYSTEMS",
     "aggregate_per_problem",
     "canonical_json_hash",
     "dataset_manifest",
+    "validation_manifest",
+    "split_source_attestation",
     "find_forbidden_bypass",
+    "format_retrieval_context",
     "load_minif2f",
     "paired_bootstrap_ci",
     "paired_rescue_loss",
     "parse_lean_diagnostics",
     "pass_at_k",
     "record_key",
+    "run_stage",
+    "stage_spec",
+    "summarize_stage",
+    "protocol_hash",
+    "freeze_test_config",
+    "load_frozen_test_config",
+    "build_prefreeze_audit",
+    "write_protocol_artifact",
+    "write_analysis_artifacts",
+    "analyze_saved_stage",
     "replace_terminal_sorry",
+    "sample_seed",
     "textual_retrieved_usage",
+    "tool_definition",
+    "validate_local_retriever_url",
 ]

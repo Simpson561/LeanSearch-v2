@@ -7,7 +7,7 @@
 #   url: https://leansearch.net
 
 # Add the two LLM profiles used by the paper. Each entry under `llm.*` is
-# a named OpenAI-compatible profile that any role can pick up by name.
+# a named OpenAI-compatible or Anthropic Vertex profile that any role can pick up by name.
 # Keys are read from env vars by default; inline `api_key:` also works but
 # is discouraged for committed configs.
 # llm:
@@ -15,6 +15,13 @@
 #     base_url: https://api.your-vendor.example/v1
 #     api_key_env: SONNET_API_KEY
 #     model: claude-sonnet-4-5-20250929
+#     max_tokens: 32768
+#   sonnet_vertex:
+#     provider: anthropic_vertex
+#     project_id: your-gcp-project
+#     region: global
+#     model: claude-sonnet-4-5@20250929
+#     temperature: 0.0
 #     max_tokens: 32768
 #   kimi:
 #     base_url: https://api.your-vendor.example/v1
@@ -34,6 +41,7 @@
 #   query_llm: sonnet
 #   parallelism: 32
 #   reflection_rounds: 8
+#   strict_integrity: false     # true rejects axiom/sorry and statement rewrites
 
 # Tunables for the dependency-aware informalizer (corpus build step 1c).
 # All fields are optional; the defaults below match the values used to

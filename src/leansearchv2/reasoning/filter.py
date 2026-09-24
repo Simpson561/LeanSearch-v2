@@ -16,7 +16,7 @@ from . import prompts
 from .decompose import _parse_json
 
 
-_MAX_DOCS_TO_LLM = 20
+_DEFAULT_MAX_DOCS_TO_LLM = 20
 _FALLBACK_KEEP = 5
 
 
@@ -45,11 +45,14 @@ async def _filter_single(
     step_description: str,
     query: str,
     docs: list[SearchResult],
+    max_docs_to_llm: int = _DEFAULT_MAX_DOCS_TO_LLM,
 ) -> tuple[list[int], str]:
     """Return (kept_indices, reasoning) for one (query, docs) pair."""
+    if type(max_docs_to_llm) is not int or max_docs_to_llm < 1:
+        raise ValueError("max_docs_to_llm must be a positive integer")
     if not docs:
         return [], "no docs to filter"
-    truncated = docs[:_MAX_DOCS_TO_LLM]
+    truncated = docs[:max_docs_to_llm]
     results_str = "\n\n".join(f"[{i}] {_pretty_inline(d)}" for i, d in enumerate(truncated))
     prompt = prompts.FILTER.format(
         formal_statement=formal_statement,
@@ -73,6 +76,7 @@ async def filter_results(
     formal_statement: str,
     query_to_docs: dict[str, list[SearchResult]],
     query_to_step_desc: dict[str, str],
+    max_docs_to_llm: int = _DEFAULT_MAX_DOCS_TO_LLM,
 ) -> tuple[dict[str, list[SearchResult]], str]:
     """Filter `query_to_docs` query-by-query in parallel.
 
@@ -88,6 +92,7 @@ async def filter_results(
             step_description=query_to_step_desc.get(q, "(no step context)"),
             query=q,
             docs=query_to_docs[q],
+            max_docs_to_llm=max_docs_to_llm,
         )
         for q in queries
     ]

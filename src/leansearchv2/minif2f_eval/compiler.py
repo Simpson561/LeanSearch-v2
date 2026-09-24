@@ -13,8 +13,10 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +25,10 @@ from .sandbox import (
     SANDBOX_INFRASTRUCTURE_PREFIX,
     SandboxConfigurationError,
     build_sandbox_policy,
+    resolve_project_environment,
     resolve_installed_toolchain,
     sandbox_command,
     write_sandbox_policy,
-    write_sandboxed_lake_shim,
 )
 from .schema import CompilerResult, MiniF2FProblem
 
@@ -38,6 +40,16 @@ EXPECTED_REPL_TAG = f"{EXPECTED_REPL_REV}_lean-toolchain-{EXPECTED_LEAN_VERSION}
 EXPECTED_REPL_COMMIT = "cf7282896e683d50a9a446ec3854265e2e886894"
 MINIMUM_LEAN_INTERACT_VERSION = (0, 11, 4)
 PERSISTENT_WORKER_CPU_LIMIT_S = 24 * 60 * 60
+DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+ALLOWED_PROOF_AXIOMS = frozenset({"Classical.choice", "Quot.sound", "propext"})
+
+# The pinned brando MiniF2F snapshot predates two Mathlib import moves.  Keep
+# the dataset bytes immutable for benchmark identity, and translate only the
+# exact import commands at compilation time for the pinned Mathlib v4.28 tree.
+MINIF2F_IMPORT_COMPATIBILITY = {
+    "Mathlib.Algebra.BigOperators.Basic": "Mathlib.Algebra.BigOperators.Fin",
+    "Mathlib.Data.Nat.Digits": "Mathlib.Data.Nat.Digits.Defs",
+}
 
 _FORBIDDEN_BYPASSES = frozenset({"sorry", "admit", "axiom", "unsafe"})
 _UNSUPPORTED_COMMAND_TOKENS = frozenset(
@@ -71,7 +83,14 @@ _UNSUPPORTED_COMMAND_TOKENS = frozenset(
 _TERMINAL_SORRY_RE = re.compile(r":= sorry(?P<trailing>[ \t\r\n]*)\Z")
 _DIAGNOSTIC_RE = re.compile(
     r"^.*?:(?P<line>\d+):(?P<column>\d+):\s*"
-    r"(?P<severity>error|warning|info|trace):\s*(?P<message>.*)$"
+    r"(?P<severity>error|warning|info|trace)(?:\([^)]*\))?:\s*(?P<message>.*)$"
+)
+_DECLARATION_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:theorem|lemma)[ \t]+(?P<name>[^\s:({\[]+)"
+)
+_AXIOM_LIST_RE = re.compile(
+    r"depends on axioms:\s*\[(?P<axioms>[^\]]*)\]",
+    re.IGNORECASE,
 )
 
 
@@ -81,6 +100,100 @@ class LeanCompilerConfigurationError(RuntimeError):
 
 class LeanResponseProtocolError(RuntimeError):
     """Raised when lean-interact returns an unknown response shape."""
+
+
+class LeanOutputLimitError(RuntimeError):
+    """Raised when candidate-controlled compiler output exceeds its byte budget."""
+
+
+@dataclass(frozen=True)
+class _DirectLeanLaunch:
+    """One cached, exact-Lean launch configuration for a pinned Lake project."""
+
+    executable: Path
+    environment: dict[str, str]
+
+
+def normalize_minif2f_header(header: str) -> str:
+    """Translate only pinned, obsolete MiniF2F import commands for v4.28."""
+
+    if type(header) is not str:
+        raise ValueError("MiniF2F header must be a string")
+    normalized: list[str] = []
+    for line in header.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        newline = line[len(stripped) :]
+        prefix = "import "
+        if stripped.startswith(prefix):
+            module = stripped[len(prefix) :].strip()
+            replacement = MINIF2F_IMPORT_COMPATIBILITY.get(module)
+            if replacement is not None:
+                indentation = stripped[: len(stripped) - len(stripped.lstrip())]
+                line = f"{indentation}{prefix}{replacement}{newline}"
+        normalized.append(line)
+    return "".join(normalized)
+
+
+def _declaration_name(statement: str) -> str:
+    match = _DECLARATION_RE.search(statement)
+    if match is None:
+        raise ValueError("formal statement must declare a theorem or lemma")
+    return match.group("name")
+
+
+def _append_axiom_audit(source: str, statement: str) -> tuple[str, str]:
+    declaration = _declaration_name(statement)
+    return f"{source.rstrip()}\n\n#print axioms {declaration}\n", declaration
+
+
+def _audited_axioms(stdout: str, stderr: str, declaration: str) -> set[str]:
+    output = "\n".join((stdout, stderr))
+    relevant = [line for line in output.splitlines() if declaration in line]
+    for line in reversed(relevant):
+        if "does not depend on any axioms" in line.lower():
+            return set()
+        match = _AXIOM_LIST_RE.search(line)
+        if match is not None:
+            return {
+                item.strip()
+                for item in match.group("axioms").split(",")
+                if item.strip()
+            }
+    raise LeanCompilerConfigurationError(
+        f"semantic axiom audit output is missing for declaration {declaration!r}"
+    )
+
+
+def _validate_memory_hard_limit(memory_hard_limit_mb: int | None) -> None:
+    if memory_hard_limit_mb is not None and (
+        type(memory_hard_limit_mb) is not int or memory_hard_limit_mb < 1
+    ):
+        raise ValueError("memory_hard_limit_mb must be a positive integer or None")
+
+
+def _read_capped_repl_frame(stream: Any, *, max_bytes: int) -> str:
+    """Read one binary ``\n\n``-terminated REPL frame without over-allocating."""
+
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer")
+    output = bytearray()
+    read = getattr(stream, "read1", None) or stream.read
+    while not output.endswith(b"\n\n"):
+        remaining = max_bytes - len(output)
+        chunk = read(min(64 * 1024, remaining + 1))
+        if not chunk:
+            break
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        if len(chunk) > remaining:
+            output.extend(chunk[:remaining])
+            raise LeanOutputLimitError(
+                f"Lean REPL output limit exceeded ({max_bytes} bytes)"
+            )
+        output.extend(chunk)
+    if not output:
+        raise BrokenPipeError("The Lean server returned no output.")
+    return output.decode("utf-8", errors="replace")
 
 
 def _numeric_version_prefix(version: str) -> tuple[int, ...]:
@@ -136,6 +249,8 @@ def _start_sandboxed_lean_server(
     server_type: type[Any],
     config: Any,
     repl_binary: Path,
+    policy_path: Path,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> Any:
     """Start LeanServer without lean-interact's Linux ``preexec_fn`` hook.
 
@@ -146,24 +261,113 @@ def _start_sandboxed_lean_server(
 
     class SandboxedLeanServer(server_type):
         def start(self) -> None:
+            self._sandbox_max_output_bytes = max_output_bytes
+            self._sandbox_stderr = bytearray()
+            self._sandbox_stderr_error = None
             self._proc = subprocess.Popen(
-                [str(self.config.lake_path), "env", str(repl_binary)],
+                sandbox_command(policy_path, repl_binary, []),
                 cwd=self.config.working_dir,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                encoding="utf-8",
-                text=True,
-                bufsize=1,
+                text=False,
+                bufsize=0,
                 start_new_session=True,
                 preexec_fn=None,
             )
+            self._sandbox_pgid = self._proc.pid
+            self._sandbox_stderr_thread = threading.Thread(
+                target=self._drain_sandbox_stderr,
+                daemon=True,
+            )
+            self._sandbox_stderr_thread.start()
             if not self.is_alive():
                 stdout, stderr = self.get_stdout_stderr()
                 raise ChildProcessError(
                     "The sandboxed Lean server could not be started:\n"
                     f"stdout: {stdout}\nstderr: {stderr}"
                 )
+
+        def _drain_sandbox_stderr(self) -> None:
+            process = self._proc
+            stream = getattr(process, "stderr", None)
+            if process is None or stream is None:
+                return
+            read = getattr(stream, "read1", None) or stream.read
+            try:
+                while True:
+                    remaining = max_output_bytes - len(self._sandbox_stderr)
+                    chunk = read(min(64 * 1024, remaining + 1))
+                    if not chunk:
+                        return
+                    if len(chunk) > remaining:
+                        self._sandbox_stderr.extend(chunk[:remaining])
+                        self._sandbox_stderr_error = LeanOutputLimitError(
+                            f"Lean REPL stderr output limit exceeded ({max_output_bytes} bytes)"
+                        )
+                        try:
+                            os.killpg(self._sandbox_pgid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        return
+                    self._sandbox_stderr.extend(chunk)
+            except BaseException as exc:
+                self._sandbox_stderr_error = exc
+
+        def _execute_cmd_in_repl(
+            self,
+            json_query: str,
+            verbose: bool,
+            timeout: float | None,
+        ) -> str:
+            process = self._proc
+            assert process is not None and process.stdin is not None and process.stdout is not None
+            with self._lock:
+                if self._sandbox_stderr_error is not None:
+                    raise self._sandbox_stderr_error
+                process.stdin.write(json_query.encode("utf-8") + b"\n\n")
+                process.stdin.flush()
+                result: list[str] = []
+                failure: list[BaseException] = []
+
+                def reader() -> None:
+                    try:
+                        result.append(
+                            _read_capped_repl_frame(
+                                process.stdout,
+                                max_bytes=max_output_bytes,
+                            )
+                        )
+                    except BaseException as exc:
+                        failure.append(exc)
+
+                thread = threading.Thread(target=reader, daemon=True)
+                thread.start()
+                thread.join(timeout)
+                if thread.is_alive():
+                    self.kill()
+                    raise TimeoutError(
+                        f"The Lean server did not respond in time (timeout={timeout}) and is now killed."
+                    )
+                if failure:
+                    self.kill()
+                    raise failure[0]
+                if self._sandbox_stderr_error is not None:
+                    self.kill()
+                    raise self._sandbox_stderr_error
+                return result[0]
+
+        def get_stdout_stderr(self) -> tuple[str, str]:
+            stdout = ""
+            process = self._proc
+            if process is not None and process.stdout is not None:
+                value = process.stdout.read(max_output_bytes + 1)
+                if len(value) > max_output_bytes:
+                    raise LeanOutputLimitError(
+                        f"Lean REPL startup output limit exceeded ({max_output_bytes} bytes)"
+                    )
+                stdout = value.decode("utf-8", errors="replace")
+            return stdout, bytes(self._sandbox_stderr).decode("utf-8", errors="replace")
 
     return SandboxedLeanServer(config)
 
@@ -232,7 +436,7 @@ def find_forbidden_bypass(text: str) -> str | None:
             block_depth = 1
             index += 2
             continue
-        if text.startswith('s!"', index):
+        if any(text.startswith(prefix, index) for prefix in ('s!"', 'm!"', 'f!"')):
             return "interpolated_string"
         if text[index] == "r":
             delimiter_end = index + 1
@@ -382,7 +586,21 @@ def _prepare_source(
             f"candidate proof rejected: forbidden Lean bypass token {token!r}",
             token,
         )
-    return problem.header + statement, None
+    try:
+        header = normalize_minif2f_header(problem.header)
+    except ValueError as exc:
+        return None, _rejected_result(started_at, f"candidate proof rejected: {exc}")
+    # The released MiniF2F parquet stores its shared header without a trailing
+    # newline (it ends in ``open Topology``). Concatenating it verbatim creates
+    # the invalid token ``Topologytheorem`` and makes every proof fail before
+    # its theorem is declared. Normalize only the boundary, while preserving
+    # the statement itself for the immutable benchmark audit.
+    if header:
+        statement_body = statement.lstrip("\r\n")
+        source = f"{header.rstrip()}\n\n{statement_body}"
+    else:
+        source = statement.lstrip("\r\n")
+    return source, None
 
 
 def _validate_timeout(timeout_s: float) -> None:
@@ -435,6 +653,77 @@ def _contains_sorry_diagnostic(stdout: str, stderr: str) -> bool:
     return "declaration uses 'sorry'" in combined or "declaration uses `sorry`" in combined
 
 
+@dataclass
+class _OutputBudget:
+    limit: int
+    used: int = 0
+
+    def append(self, target: bytearray, chunk: bytes) -> None:
+        remaining = self.limit - self.used
+        if len(chunk) > remaining:
+            if remaining > 0:
+                target.extend(chunk[:remaining])
+                self.used += remaining
+            raise LeanOutputLimitError(
+                f"Lean compiler output limit exceeded ({self.limit} bytes)"
+            )
+        target.extend(chunk)
+        self.used += len(chunk)
+
+
+async def _read_capped_stream(
+    stream: Any,
+    target: bytearray,
+    budget: _OutputBudget,
+) -> None:
+    if stream is None or not callable(getattr(stream, "read", None)):
+        raise RuntimeError("sandbox process is missing a readable output pipe")
+    while True:
+        remaining = max(0, budget.limit - budget.used)
+        chunk = await stream.read(min(64 * 1024, remaining + 1))
+        if not chunk:
+            return
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        budget.append(target, chunk)
+
+
+@dataclass
+class _ProcessCapture:
+    process: Any
+    limit: int
+    stdout: bytearray = field(default_factory=bytearray)
+    stderr: bytearray = field(default_factory=bytearray)
+    tasks: tuple[asyncio.Task[Any], ...] = field(init=False)
+    task: asyncio.Task[tuple[bytes, bytes]] = field(init=False)
+
+    def __post_init__(self) -> None:
+        budget = _OutputBudget(self.limit)
+        stdout_task = asyncio.create_task(
+            _read_capped_stream(self.process.stdout, self.stdout, budget)
+        )
+        stderr_task = asyncio.create_task(
+            _read_capped_stream(self.process.stderr, self.stderr, budget)
+        )
+        wait_task = asyncio.create_task(self.process.wait())
+        self.tasks = (stdout_task, stderr_task, wait_task)
+        self.task = asyncio.create_task(self._join())
+
+    async def _join(self) -> tuple[bytes, bytes]:
+        await asyncio.gather(*self.tasks)
+        return bytes(self.stdout), bytes(self.stderr)
+
+    async def finish(self, timeout_s: float) -> None:
+        done, pending = await asyncio.wait(self.tasks, timeout=timeout_s)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if not self.task.done():
+            self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+
 async def _bounded_communication_result(
     communication: "asyncio.Task[tuple[Any, Any]]",
     timeout_s: float,
@@ -445,14 +734,26 @@ async def _bounded_communication_result(
         return None
 
 
-def _signal_process_group(process: Any, sig: int) -> None:
+def _process_group_id(process: Any) -> int:
     pid = getattr(process, "pid", None)
     if type(pid) is not int or pid <= 0:
         raise RuntimeError("sandbox process has no valid process-group leader pid")
+    return pid
+
+
+def _signal_process_group(process_group: int, sig: int) -> bool:
     try:
-        os.killpg(pid, sig)
+        os.killpg(process_group, sig)
     except ProcessLookupError:
-        pass
+        return False
+    return True
+
+
+async def _cleanup_process_group(process_group: int, grace_s: float) -> None:
+    had_members = _signal_process_group(process_group, signal.SIGTERM)
+    if had_members and grace_s > 0:
+        await asyncio.sleep(grace_s)
+    _signal_process_group(process_group, signal.SIGKILL)
 
 
 async def terminate_process_group(
@@ -463,13 +764,8 @@ async def terminate_process_group(
 ) -> tuple[Any, Any]:
     """TERM then KILL one new-session process group and bound pipe draining."""
 
-    if getattr(process, "returncode", None) is None:
-        _signal_process_group(process, signal.SIGTERM)
-    result = await _bounded_communication_result(communication, grace_s)
-    if result is not None:
-        return result
-    if getattr(process, "returncode", None) is None:
-        _signal_process_group(process, signal.SIGKILL)
+    process_group = _process_group_id(process)
+    await _cleanup_process_group(process_group, grace_s)
     result = await _bounded_communication_result(communication, max(grace_s, 1.0))
     if result is not None:
         return result
@@ -479,7 +775,7 @@ async def terminate_process_group(
 
 
 class SubprocessLeanCompiler:
-    """Compile each proof with ``lake env lean`` in the pinned Mathlib project."""
+    """Compile each proof with the exact Lean toolchain for the pinned project."""
 
     def __init__(
         self,
@@ -489,22 +785,195 @@ class SubprocessLeanCompiler:
         process_factory: Callable[..., Any] | None = None,
         terminate_grace_s: float = 1.0,
         memory_hard_limit_mb: int | None = None,
+        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+        use_os_sandbox: bool = True,
     ) -> None:
+        if type(max_output_bytes) is not int or max_output_bytes < 1:
+            raise ValueError("max_output_bytes must be a positive integer")
+        _validate_memory_hard_limit(memory_hard_limit_mb)
+        if type(use_os_sandbox) is not bool:
+            raise ValueError("use_os_sandbox must be a bool")
         self.project_dir = Path(project_dir).resolve()
         self.lake_path = str(lake_path)
         self._process_factory = process_factory
         self.terminate_grace_s = terminate_grace_s
         self.memory_hard_limit_mb = memory_hard_limit_mb
+        self.max_output_bytes = max_output_bytes
+        self.use_os_sandbox = use_os_sandbox
+        self._direct_launch: _DirectLeanLaunch | None = None
+        self._direct_launch_lock = threading.Lock()
 
-    async def _start_process(self, command: list[str]) -> Any:
+    def preflight(self) -> None:
+        """Resolve and cache the exact direct Lean launch before parallel work."""
+
+        _validate_project(self.project_dir, "SubprocessLeanCompiler")
+        if self._process_factory is None and not self.use_os_sandbox:
+            self._resolve_direct_launch()
+
+    def _resolve_direct_launch(self) -> _DirectLeanLaunch:
+        """Derive and cache Lake's static project paths without running Lake.
+
+        The MiniF2F project is pinned and all dependencies are materialized in
+        ``.lake``.  Running ``lake env lean`` for every candidate nevertheless
+        makes Lake inspect every dependency checkout each time.  Reconstructing
+        the four environment variables consumed by Lean from the pinned
+        manifest avoids that work while retaining the exact installed compiler.
+        """
+
+        cached = self._direct_launch
+        if cached is not None:
+            return cached
+        with self._direct_launch_lock:
+            cached = self._direct_launch
+            if cached is not None:
+                return cached
+            toolchain = resolve_installed_toolchain(
+                self.project_dir,
+                self.lake_path,
+            )
+            manifest_path = self.project_dir / "lake-manifest.json"
+            if not manifest_path.is_file():
+                raise SandboxConfigurationError(
+                    f"pinned Lake manifest is missing: {manifest_path}"
+                )
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise SandboxConfigurationError(
+                    f"pinned Lake manifest is unreadable: {manifest_path}: {exc}"
+                ) from exc
+            packages = manifest.get("packages") if isinstance(manifest, dict) else None
+            packages_dir_raw = (
+                manifest.get("packagesDir") if isinstance(manifest, dict) else None
+            )
+            if not isinstance(packages, list) or not isinstance(packages_dir_raw, str):
+                raise SandboxConfigurationError(
+                    f"pinned Lake manifest has invalid packages/packagesDir: {manifest_path}"
+                )
+            packages_dir = (self.project_dir / packages_dir_raw).resolve()
+            if not packages_dir.is_relative_to(self.project_dir):
+                raise SandboxConfigurationError(
+                    f"Lake packagesDir escapes the pinned project: {packages_dir}"
+                )
+            if not packages_dir.is_dir():
+                raise SandboxConfigurationError(
+                    f"Lake packages directory is missing: {packages_dir}"
+                )
+
+            dependency_roots: list[Path] = []
+            dependency_builds: list[Path] = []
+            for record in reversed(packages):
+                if not isinstance(record, dict):
+                    raise SandboxConfigurationError(
+                        f"pinned Lake manifest contains a non-object package: {manifest_path}"
+                    )
+                # Inherited packages (notably Cli) are supplied by the exact
+                # Lean toolchain and intentionally have no local Lake build.
+                if record.get("inherited") is True:
+                    continue
+                name = record.get("name")
+                sub_dir = record.get("subDir")
+                invalid_subdirectory = sub_dir not in (None, "") and not isinstance(
+                    sub_dir, str
+                )
+                if not isinstance(name, str) or not name or invalid_subdirectory:
+                    raise SandboxConfigurationError(
+                        f"pinned Lake manifest has an invalid package entry: {record!r}"
+                    )
+                package_root = (packages_dir / name).resolve()
+                if sub_dir:
+                    package_root = (package_root / sub_dir).resolve()
+                if not package_root.is_relative_to(packages_dir):
+                    raise SandboxConfigurationError(
+                        f"Lake package {name!r} escapes packagesDir: {package_root}"
+                    )
+                build = package_root / ".lake" / "build" / "lib" / "lean"
+                if not package_root.is_dir():
+                    raise SandboxConfigurationError(
+                        f"Lake package checkout is missing for {name!r}: {package_root}"
+                    )
+                if not build.is_dir():
+                    raise SandboxConfigurationError(
+                        f"Lake package build directory is missing for {name!r}: {build}"
+                    )
+                dependency_roots.append(package_root)
+                dependency_builds.append(build.resolve())
+
+            project_build = self.project_dir / ".lake" / "build" / "lib" / "lean"
+            toolchain_lib = toolchain.root / "lib" / "lean"
+            toolchain_src = toolchain.root / "src" / "lean"
+            required_directories = (project_build, toolchain_lib, toolchain_src)
+            missing = [str(path) for path in required_directories if not path.is_dir()]
+            if missing:
+                raise SandboxConfigurationError(
+                    "direct Lean launch requires existing project/toolchain paths: "
+                    + ", ".join(missing)
+                )
+            executable = toolchain.lean.resolve()
+            if not executable.is_file() or not os.access(executable, os.X_OK):
+                raise SandboxConfigurationError(
+                    f"exact Lean executable is unavailable or not executable: {executable}"
+                )
+
+            lean_path = [
+                *dependency_builds,
+                project_build.resolve(),
+                toolchain_lib.resolve(),
+            ]
+            lean_src_path = [
+                *dependency_roots,
+                self.project_dir,
+                toolchain_src.resolve(),
+            ]
+            # Native plugins, if present, are emitted beside package Lean
+            # libraries.  Including those roots is harmless for pure olean
+            # packages and matches Lake's runtime lookup semantics.
+            library_path = [
+                *dependency_builds,
+                project_build.resolve(),
+                toolchain_lib.resolve(),
+            ]
+            environment = dict(os.environ)
+            environment.update(
+                {
+                    "PATH": os.pathsep.join(
+                        (
+                            str(toolchain.root / "bin"),
+                            environment.get("PATH", "/usr/bin:/bin"),
+                        )
+                    ),
+                    "LEAN_PATH": os.pathsep.join(map(str, lean_path)),
+                    "LEAN_SRC_PATH": os.pathsep.join(map(str, lean_src_path)),
+                    "LEAN_SYSROOT": str(toolchain.root.resolve()),
+                    "LD_LIBRARY_PATH": os.pathsep.join(map(str, library_path)),
+                    "ELAN_TOOLCHAIN": EXPECTED_LEAN_TOOLCHAIN,
+                    "ELAN_NO_UPDATE_CHECK": "1",
+                }
+            )
+            cached = _DirectLeanLaunch(
+                executable=executable,
+                environment=environment,
+            )
+            self._direct_launch = cached
+            return cached
+
+    async def _start_process(
+        self,
+        command: list[str],
+        environment: Mapping[str, str] | None = None,
+    ) -> Any:
         factory = self._process_factory or asyncio.create_subprocess_exec
-        process = factory(
-            *command,
-            cwd=str(self.project_dir),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        kwargs: dict[str, Any] = {
+            "cwd": str(self.project_dir),
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "start_new_session": True,
+        }
+        # Test/process adapters intentionally retain the historic call shape;
+        # only the real child receives the derived host environment.
+        if self._process_factory is None and environment is not None:
+            kwargs["env"] = dict(environment)
+        process = factory(*command, **kwargs)
         if inspect.isawaitable(process):
             return await process
         return process
@@ -520,6 +989,18 @@ class SubprocessLeanCompiler:
         if rejection is not None:
             return rejection
         assert source is not None
+        audit_declaration: str | None = None
+        if self._process_factory is None:
+            try:
+                source, audit_declaration = _append_axiom_audit(
+                    source,
+                    problem.formal_statement,
+                )
+            except ValueError as exc:
+                return _rejected_result(
+                    started_at,
+                    f"candidate proof rejected: {exc}",
+                )
         source_digest = _source_hash(source)
         try:
             _validate_timeout(timeout_s)
@@ -537,13 +1018,23 @@ class SubprocessLeanCompiler:
                 scratch = Path(scratch_name).resolve()
                 source_path = scratch / "Main.lean"
                 source_path.write_text(source, encoding="utf-8")
+                process_environment: Mapping[str, str] | None = None
                 if self._process_factory is not None:
                     command = [
                         self.lake_path,
                         "env",
                         "lean",
+                        "-j1",
                         str(source_path),
                     ]
+                elif not self.use_os_sandbox:
+                    launch = self._resolve_direct_launch()
+                    command = [
+                        str(launch.executable),
+                        "-j1",
+                        str(source_path),
+                    ]
+                    process_environment = launch.environment
                 else:
                     toolchain = resolve_installed_toolchain(
                         self.project_dir,
@@ -555,76 +1046,132 @@ class SubprocessLeanCompiler:
                         toolchain=toolchain,
                         timeout_s=float(timeout_s),
                         memory_limit_mb=self.memory_hard_limit_mb,
+                        executable=toolchain.lean,
+                        allow_regular_file_writes=False,
                     )
                     policy_path = scratch / "sandbox-policy.json"
                     write_sandbox_policy(policy_path, policy)
                     command = sandbox_command(
                         policy_path,
-                        toolchain.lake,
-                        ["env", "lean", str(source_path)],
+                        toolchain.lean,
+                        ["-j1", str(source_path)],
                     )
-                process = await self._start_process(command)
-                communication = asyncio.create_task(process.communicate())
+                process = await self._start_process(command, process_environment)
+                process_group = _process_group_id(process)
+                capture = _ProcessCapture(process, self.max_output_bytes)
                 try:
                     done, _ = await asyncio.wait(
-                        {communication},
+                        {capture.task},
                         timeout=float(timeout_s),
                     )
                 except asyncio.CancelledError:
                     cleanup = asyncio.create_task(
-                        terminate_process_group(
-                            process,
-                            communication,
-                            grace_s=self.terminate_grace_s,
-                        )
+                        _cleanup_process_group(process_group, self.terminate_grace_s)
                     )
                     await asyncio.shield(cleanup)
+                    await capture.finish(max(self.terminate_grace_s, 1.0))
                     raise
                 if not done:
                     cleanup = asyncio.create_task(
-                        terminate_process_group(
-                            process,
-                            communication,
-                            grace_s=self.terminate_grace_s,
-                        )
+                        _cleanup_process_group(process_group, self.terminate_grace_s)
                     )
-                    stdout_value, stderr_value = await asyncio.shield(cleanup)
+                    await asyncio.shield(cleanup)
+                    await capture.finish(max(self.terminate_grace_s, 1.0))
                     return _failure_result(
                         started_at,
                         error=f"Lean compilation timed out after {float(timeout_s):g}s",
                         source_hash=source_digest,
-                        stdout=_decode_output(stdout_value),
-                        stderr=_decode_output(stderr_value),
+                        stdout=_decode_output(bytes(capture.stdout)),
+                        stderr=_decode_output(bytes(capture.stderr)),
                         exit_code=getattr(process, "returncode", None),
                         timed_out=True,
                         failure_kind="timeout",
                     )
-                stdout_value, stderr_value = communication.result()
+                try:
+                    stdout_value, stderr_value = capture.task.result()
+                except LeanOutputLimitError as exc:
+                    cleanup = asyncio.create_task(
+                        _cleanup_process_group(process_group, self.terminate_grace_s)
+                    )
+                    await asyncio.shield(cleanup)
+                    await capture.finish(max(self.terminate_grace_s, 1.0))
+                    return _failure_result(
+                        started_at,
+                        error=str(exc),
+                        source_hash=source_digest,
+                        stdout=_decode_output(bytes(capture.stdout)),
+                        stderr=_decode_output(bytes(capture.stderr)),
+                        exit_code=getattr(process, "returncode", None),
+                        failure_kind="resource",
+                    )
+                except Exception:
+                    cleanup = asyncio.create_task(
+                        _cleanup_process_group(process_group, self.terminate_grace_s)
+                    )
+                    await asyncio.shield(cleanup)
+                    await capture.finish(max(self.terminate_grace_s, 1.0))
+                    raise
+
                 stdout = _decode_output(stdout_value)
                 stderr = _decode_output(stderr_value)
                 returncode = getattr(process, "returncode", None)
                 diagnostics = parse_lean_diagnostics(stdout, stderr)
                 has_sorry = _contains_sorry_diagnostic(stdout, stderr)
                 complete = returncode == 0 and not _contains_error_diagnostic(stdout, stderr)
-                success = complete and not has_sorry
+                unexpected_axioms: set[str] = set()
+                axiom_audit_error = ""
+                if complete and not has_sorry and audit_declaration is not None:
+                    try:
+                        unexpected_axioms = _audited_axioms(
+                            stdout,
+                            stderr,
+                            audit_declaration,
+                        ) - ALLOWED_PROOF_AXIOMS
+                    except LeanCompilerConfigurationError as exc:
+                        axiom_audit_error = str(exc)
+                success = (
+                    complete
+                    and not has_sorry
+                    and not unexpected_axioms
+                    and not axiom_audit_error
+                )
                 if success:
                     error = ""
                     failure_kind = "none"
+                elif unexpected_axioms:
+                    error = "semantic axiom audit rejected dependencies: " + ", ".join(
+                        sorted(unexpected_axioms)
+                    )
+                    failure_kind = "proof"
+                elif axiom_audit_error:
+                    error = axiom_audit_error
+                    failure_kind = "configuration"
                 elif SANDBOX_CONFIGURATION_PREFIX in stderr:
                     error = diagnostics or stderr.strip()
                     failure_kind = "configuration"
                 elif SANDBOX_INFRASTRUCTURE_PREFIX in stderr:
                     error = diagnostics or stderr.strip()
                     failure_kind = "infrastructure"
+                elif returncode is not None and returncode < 0:
+                    signal_number = -returncode
+                    error = f"Lean terminated by signal {signal_number}"
+                    if signal_number in {
+                        signal.SIGKILL,
+                        signal.SIGXCPU,
+                        signal.SIGXFSZ,
+                    }:
+                        failure_kind = "resource"
+                    else:
+                        failure_kind = "infrastructure"
                 elif has_sorry and complete:
                     error = diagnostics or "Lean reported an incomplete proof containing sorry"
                     failure_kind = "proof"
-                elif diagnostics:
+                elif _contains_error_diagnostic(stdout, stderr):
                     error = diagnostics
                     failure_kind = "proof"
                 else:
                     error = f"Lean exited with code {returncode} without diagnostics"
-                    failure_kind = "proof"
+                    failure_kind = "infrastructure"
                 return CompilerResult(
                     success=success,
                     complete=complete,
@@ -764,9 +1311,14 @@ class LeanInteractCompiler:
         repl_rev: str = EXPECTED_REPL_REV,
         lake_path: str | Path = "lake",
         memory_hard_limit_mb: int | None = None,
+        max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+        terminate_grace_s: float = 1.0,
         server_factory: Callable[[], Any] | None = None,
         command_factory: Callable[[str], Any] | None = None,
     ) -> None:
+        if type(max_output_bytes) is not int or max_output_bytes < 1:
+            raise ValueError("max_output_bytes must be a positive integer")
+        _validate_memory_hard_limit(memory_hard_limit_mb)
         self.project_dir = Path(project_dir).resolve()
         self.local_repl_path = (
             Path(local_repl_path).resolve() if local_repl_path is not None else None
@@ -777,6 +1329,8 @@ class LeanInteractCompiler:
         self.repl_rev = repl_rev
         self.lake_path = str(lake_path)
         self.memory_hard_limit_mb = memory_hard_limit_mb
+        self.max_output_bytes = max_output_bytes
+        self.terminate_grace_s = terminate_grace_s
         self._server_factory = server_factory
         self._command_factory = command_factory
         self._server: Any = None
@@ -869,6 +1423,9 @@ class LeanInteractCompiler:
 
         try:
             toolchain = resolve_installed_toolchain(self.project_dir, self.lake_path)
+            project_environment = resolve_project_environment(
+                self.project_dir, toolchain
+            )
         except SandboxConfigurationError as exc:
             raise self._configuration_error(str(exc)) from exc
 
@@ -886,19 +1443,14 @@ class LeanInteractCompiler:
                 toolchain=toolchain,
                 timeout_s=PERSISTENT_WORKER_CPU_LIMIT_S,
                 memory_limit_mb=self.memory_hard_limit_mb,
-                extra_read_execute_paths=[repl_path],
+                executable=repl_path / ".lake" / "build" / "bin" / "repl",
+                project_environment=project_environment,
             )
             policy_path = scratch / "sandbox-policy.json"
             write_sandbox_policy(policy_path, policy)
-            shim_path = scratch / "lake-sandbox"
-            write_sandboxed_lake_shim(
-                shim_path,
-                policy_path=policy_path,
-                lake_path=toolchain.lake,
-            )
             project = LocalProject(
                 directory=str(self.project_dir),
-                lake_path=str(shim_path),
+                lake_path=str(toolchain.lake),
                 auto_build=False,
             )
             kwargs: dict[str, Any] = {
@@ -906,14 +1458,20 @@ class LeanInteractCompiler:
                 "local_repl_path": str(repl_path),
                 "repl_rev": self.repl_rev,
                 "build_repl": False,
-                "lake_path": str(shim_path),
+                "lake_path": str(toolchain.lake),
             }
             if self.memory_hard_limit_mb is not None:
                 kwargs["memory_hard_limit_mb"] = self.memory_hard_limit_mb
             config = LeanREPLConfig(**kwargs)
             repl_binary = repl_path / ".lake" / "build" / "bin" / "repl"
             return (
-                _start_sandboxed_lean_server(LeanServer, config, repl_binary),
+                _start_sandboxed_lean_server(
+                    LeanServer,
+                    config,
+                    repl_binary,
+                    policy_path,
+                    self.max_output_bytes,
+                ),
                 scratch_owner,
             )
         except SandboxConfigurationError as exc:
@@ -932,22 +1490,15 @@ class LeanInteractCompiler:
         return await asyncio.to_thread(self._create_real_server)
 
     async def _destroy_server_resource(self, server: Any, scratch_owner: Any) -> None:
-        process = getattr(server, "_proc", None)
-        process_group: int | None = None
-        pid = getattr(process, "pid", None)
-        if type(pid) is int and pid > 0:
-            try:
-                candidate_group = os.getpgid(pid)
-                if candidate_group == pid and candidate_group != os.getpgrp():
-                    process_group = candidate_group
-            except ProcessLookupError:
-                pass
+        process_group = getattr(server, "_sandbox_pgid", None)
+        if type(process_group) is not int or process_group <= 0:
+            process_group = None
         try:
             if process_group is not None:
-                try:
-                    os.killpg(process_group, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                await _cleanup_process_group(
+                    process_group,
+                    self.terminate_grace_s,
+                )
             if server is not None:
                 kill = getattr(server, "kill", None)
                 if callable(kill):
@@ -958,11 +1509,6 @@ class LeanInteractCompiler:
                         if inspect.isawaitable(result):
                             await result
         finally:
-            if process_group is not None:
-                try:
-                    os.killpg(process_group, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
             if scratch_owner is not None:
                 await asyncio.to_thread(scratch_owner.cleanup)
 
@@ -977,14 +1523,17 @@ class LeanInteractCompiler:
             try:
                 server, scratch_owner = await creation
             except BaseException:
-                return
-            try:
-                await self._destroy_server_resource(server, scratch_owner)
-            except BaseException:
-                # A reaper owns no user-visible request. Its sole job is to
-                # make the best possible cleanup attempt without leaking an
-                # unobserved background exception.
-                return
+                pass
+            else:
+                try:
+                    await self._destroy_server_resource(server, scratch_owner)
+                except BaseException:
+                    # A reaper owns no user-visible request. Its sole job is
+                    # to finish cleanup without an unobserved exception.
+                    pass
+            finally:
+                if self._creation_task is creation:
+                    self._creation_task = None
 
         reaper = asyncio.create_task(reap())
         self._creation_reapers[creation] = reaper
@@ -999,14 +1548,19 @@ class LeanInteractCompiler:
             raise self._configuration_error("compiler is closed")
         if self._server is not None:
             return self._server
+        if (
+            self._creation_task is not None
+            and self._creation_task in self._creation_reapers
+        ):
+            await asyncio.shield(self._creation_reapers[self._creation_task])
+            if self._closed:
+                raise self._configuration_error("compiler is closed")
         if self._creation_task is None:
             self._creation_task = asyncio.create_task(self._create_server_resource())
         creation = self._creation_task
         try:
             server, scratch_owner = await asyncio.shield(creation)
         except asyncio.CancelledError:
-            if self._creation_task is creation:
-                self._creation_task = None
             self._schedule_creation_reaper(creation)
             raise
         except BaseException:
@@ -1168,6 +1722,14 @@ class LeanInteractCompiler:
         except asyncio.CancelledError:
             await cleanup_if_owned()
             raise
+        except LeanOutputLimitError as exc:
+            await cleanup_if_owned()
+            return _failure_result(
+                started_at=started_at,
+                error=str(exc),
+                source_hash=source_digest,
+                failure_kind="resource",
+            )
         except LeanCompilerConfigurationError as exc:
             await cleanup_if_owned()
             return _failure_result(
@@ -1189,7 +1751,6 @@ class LeanInteractCompiler:
         async with self._lock:
             self._closed = True
             creation = self._creation_task
-            self._creation_task = None
             if creation is not None:
                 self._schedule_creation_reaper(creation)
             await self._kill_server_locked()

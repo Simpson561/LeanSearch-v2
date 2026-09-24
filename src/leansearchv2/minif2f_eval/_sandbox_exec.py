@@ -19,6 +19,11 @@ INFRASTRUCTURE_PREFIX = "LEANSEARCH_SANDBOX_INFRASTRUCTURE_ERROR:"
 _LANDLOCK_CREATE_RULESET_VERSION = 1
 _LANDLOCK_RULE_PATH_BENEATH = 1
 _PR_SET_NO_NEW_PRIVS = 38
+_SCMP_ACT_ALLOW = 0x7FFF0000
+_SCMP_ACT_ERRNO_BASE = 0x00050000
+_SCMP_CMP_EQ = 4
+_SCMP_CMP_MASKED_EQ = 7
+_CLONE_THREAD = 0x00010000
 
 _FS_EXECUTE = 1 << 0
 _FS_WRITE_FILE = 1 << 1
@@ -66,6 +71,139 @@ class _PathBeneathAttr(ctypes.Structure):
         ("allowed_access", ctypes.c_uint64),
         ("parent_fd", ctypes.c_int),
     ]
+
+
+class _ScmpArgCmp(ctypes.Structure):
+    _fields_ = [
+        ("arg", ctypes.c_uint),
+        ("op", ctypes.c_int),
+        ("datum_a", ctypes.c_uint64),
+        ("datum_b", ctypes.c_uint64),
+    ]
+
+
+_ALLOWED_SYSCALLS = frozenset(
+    {
+        "access",
+        "arch_prctl",
+        "brk",
+        "clock_getres",
+        "clock_gettime",
+        "clock_nanosleep",
+        "close",
+        "dup",
+        "dup2",
+        "dup3",
+        "epoll_create",
+        "epoll_create1",
+        "epoll_ctl",
+        "epoll_pwait",
+        "epoll_pwait2",
+        "epoll_wait",
+        "eventfd",
+        "eventfd2",
+        "exit",
+        "exit_group",
+        "faccessat",
+        "faccessat2",
+        "fcntl",
+        "fdatasync",
+        "flock",
+        "fstat",
+        "fstatfs",
+        "fsync",
+        "ftruncate",
+        "futex",
+        "getcpu",
+        "getcwd",
+        "getdents",
+        "getdents64",
+        "getegid",
+        "geteuid",
+        "getgid",
+        "getpid",
+        "getrandom",
+        "getresgid",
+        "getresuid",
+        "getrlimit",
+        "gettid",
+        "gettimeofday",
+        "getuid",
+        "ioctl",
+        "lseek",
+        "lstat",
+        "madvise",
+        "membarrier",
+        "mkdir",
+        "mkdirat",
+        "mmap",
+        "mprotect",
+        "mremap",
+        "munmap",
+        "nanosleep",
+        "newfstatat",
+        "open",
+        "openat",
+        "pipe",
+        "pipe2",
+        "poll",
+        "ppoll",
+        "pread64",
+        "pselect6",
+        "pwrite64",
+        "read",
+        "readahead",
+        "readlink",
+        "readlinkat",
+        "readv",
+        "rename",
+        "renameat",
+        "renameat2",
+        "restart_syscall",
+        "rmdir",
+        "rseq",
+        "rt_sigaction",
+        "rt_sigprocmask",
+        "rt_sigreturn",
+        "sched_getaffinity",
+        "sched_yield",
+        "select",
+        "set_robust_list",
+        "set_tid_address",
+        "sigaltstack",
+        "stat",
+        "statfs",
+        "statx",
+        "sysinfo",
+        "time",
+        "truncate",
+        "umask",
+        "uname",
+        "unlink",
+        "unlinkat",
+        "write",
+        "writev",
+    }
+)
+
+_ERRNO_OVERRIDES = {
+    "clone3": errno.ENOSYS,
+    "io_uring_setup": errno.ENOSYS,
+}
+
+
+def seccomp_contract() -> dict[str, Any]:
+    """Return the auditable policy contract used by the child wrapper."""
+
+    return {
+        "default_action": "errno",
+        "allowed_syscalls": _ALLOWED_SYSCALLS,
+        "clone_thread_only": True,
+        "execve_path_pointer_only": True,
+        "errno_overrides": {
+            name: errno.errorcode[number] for name, number in _ERRNO_OVERRIDES.items()
+        },
+    }
 
 
 def _syscall_numbers() -> tuple[int, int, int]:
@@ -165,22 +303,26 @@ def _apply_landlock(policy: dict[str, Any]) -> None:
         os.close(ruleset_fd)
 
 
-def _apply_seccomp() -> None:
-    seccomp = None
+def _load_seccomp() -> ctypes.CDLL:
     for library in (
-        "libseccomp.so.2",
         "/lib/x86_64-linux-gnu/libseccomp.so.2",
         "/usr/lib/x86_64-linux-gnu/libseccomp.so.2",
         "/lib/aarch64-linux-gnu/libseccomp.so.2",
         "/usr/lib/aarch64-linux-gnu/libseccomp.so.2",
     ):
         try:
-            seccomp = ctypes.CDLL(library, use_errno=True)
-            break
+            return ctypes.CDLL(library, use_errno=True)
         except OSError:
             continue
-    if seccomp is None:
-        raise SandboxConfigurationError("libseccomp.so.2 is unavailable")
+    raise SandboxConfigurationError("libseccomp.so.2 is unavailable")
+
+
+def _apply_seccomp(
+    seccomp: Any | None = None,
+    *,
+    execve_path_address: int,
+) -> None:
+    seccomp = seccomp or _load_seccomp()
     seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
     seccomp.seccomp_init.restype = ctypes.c_void_p
     seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
@@ -192,71 +334,105 @@ def _apply_seccomp() -> None:
         ctypes.c_uint,
     ]
     seccomp.seccomp_rule_add.restype = ctypes.c_int
+    seccomp.seccomp_rule_add_array.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.POINTER(_ScmpArgCmp),
+    ]
+    seccomp.seccomp_rule_add_array.restype = ctypes.c_int
     seccomp.seccomp_load.argtypes = [ctypes.c_void_p]
     seccomp.seccomp_load.restype = ctypes.c_int
     seccomp.seccomp_release.argtypes = [ctypes.c_void_p]
 
-    allow = 0x7FFF0000
-    deny = 0x00050000 | errno.EPERM
-    context = seccomp.seccomp_init(allow)
+    default_action = _SCMP_ACT_ERRNO_BASE | errno.EPERM
+    context = seccomp.seccomp_init(default_action)
     if not context:
         raise SandboxConfigurationError("seccomp_init failed")
     try:
-        network_syscalls = (
-            "socket",
-            "socketpair",
-            "connect",
-            "bind",
-            "listen",
-            "accept",
-            "accept4",
-            "sendto",
-            "sendmsg",
-            "sendmmsg",
-            "recvfrom",
-            "recvmsg",
-            "recvmmsg",
-            "shutdown",
-            "getsockname",
-            "getpeername",
-        )
-        dangerous_syscalls = (
-            "mount",
-            "umount2",
-            "pivot_root",
-            "chroot",
-            "unshare",
-            "setns",
-            "ptrace",
-            "process_vm_readv",
-            "process_vm_writev",
-            "open_by_handle_at",
-            "name_to_handle_at",
-            "bpf",
-            "userfaultfd",
-            "perf_event_open",
-            "kexec_load",
-            "init_module",
-            "finit_module",
-            "delete_module",
-            "reboot",
-            "swapon",
-            "swapoff",
-        )
-        required = {"socket", "connect", "bind"}
-        for name in network_syscalls + dangerous_syscalls:
+        for name in sorted(_ALLOWED_SYSCALLS):
             number = seccomp.seccomp_syscall_resolve_name(name.encode("ascii"))
             if number < 0:
-                if name in required:
-                    raise SandboxConfigurationError(
-                        f"libseccomp cannot resolve required syscall {name}"
-                    )
                 continue
-            result = seccomp.seccomp_rule_add(context, deny, number, 0)
-            if result != 0:
+            result = seccomp.seccomp_rule_add(context, _SCMP_ACT_ALLOW, number, 0)
+            if result not in (0, -errno.EEXIST):
                 raise SandboxConfigurationError(
                     f"seccomp_rule_add failed for {name} ({result})"
                 )
+
+        for name, error_number in _ERRNO_OVERRIDES.items():
+            number = seccomp.seccomp_syscall_resolve_name(name.encode("ascii"))
+            if number < 0:
+                continue
+            action = _SCMP_ACT_ERRNO_BASE | error_number
+            result = seccomp.seccomp_rule_add(context, action, number, 0)
+            if result not in (0, -errno.EEXIST):
+                raise SandboxConfigurationError(
+                    f"seccomp errno override failed for {name} ({result})"
+                )
+
+        clone_number = seccomp.seccomp_syscall_resolve_name(b"clone")
+        if clone_number < 0:
+            raise SandboxConfigurationError("libseccomp cannot resolve clone")
+        clone_comparison = _ScmpArgCmp(
+            arg=0,
+            op=_SCMP_CMP_MASKED_EQ,
+            datum_a=_CLONE_THREAD,
+            datum_b=_CLONE_THREAD,
+        )
+        result = seccomp.seccomp_rule_add_array(
+            context,
+            _SCMP_ACT_ALLOW,
+            clone_number,
+            1,
+            ctypes.pointer(clone_comparison),
+        )
+        if result != 0:
+            raise SandboxConfigurationError(
+                f"seccomp clone thread rule failed ({result})"
+            )
+
+        prlimit_number = seccomp.seccomp_syscall_resolve_name(b"prlimit64")
+        if prlimit_number >= 0:
+            self_comparison = _ScmpArgCmp(
+                arg=0,
+                op=_SCMP_CMP_EQ,
+                datum_a=0,
+                datum_b=0,
+            )
+            result = seccomp.seccomp_rule_add_array(
+                context,
+                _SCMP_ACT_ALLOW,
+                prlimit_number,
+                1,
+                ctypes.pointer(self_comparison),
+            )
+            if result != 0:
+                raise SandboxConfigurationError(
+                    f"seccomp self-prlimit rule failed ({result})"
+                )
+
+        execve_number = seccomp.seccomp_syscall_resolve_name(b"execve")
+        if execve_number < 0:
+            raise SandboxConfigurationError("libseccomp cannot resolve execve")
+        path_comparison = _ScmpArgCmp(
+            arg=0,
+            op=_SCMP_CMP_EQ,
+            datum_a=execve_path_address,
+            datum_b=0,
+        )
+        result = seccomp.seccomp_rule_add_array(
+            context,
+            _SCMP_ACT_ALLOW,
+            execve_number,
+            1,
+            ctypes.pointer(path_comparison),
+        )
+        if result != 0:
+            raise SandboxConfigurationError(
+                f"seccomp one-shot execve rule failed ({result})"
+            )
         result = seccomp.seccomp_load(context)
         if result != 0:
             raise SandboxConfigurationError(f"seccomp_load failed ({result})")
@@ -292,12 +468,42 @@ def _main(argv: list[str]) -> int:
         raise SandboxConfigurationError(
             f"executable {command[0]!r} is not the allowed executable {allowed!r}"
         )
-    _set_rlimits(policy["rlimits"])
-    _apply_seccomp()
-    _apply_landlock(policy)
+    child_environment = dict(policy["environment"])
+    path_buffer = ctypes.create_string_buffer(os.fsencode(command[0]))
+    argument_buffers = [ctypes.create_string_buffer(os.fsencode(item)) for item in command]
+    environment_buffers = [
+        ctypes.create_string_buffer(os.fsencode(f"{key}={value}"))
+        for key, value in child_environment.items()
+    ]
+    argument_array = (ctypes.c_char_p * (len(argument_buffers) + 1))()
+    environment_array = (ctypes.c_char_p * (len(environment_buffers) + 1))()
+    for index, buffer in enumerate(argument_buffers):
+        argument_array[index] = ctypes.cast(buffer, ctypes.c_char_p)
+    for index, buffer in enumerate(environment_buffers):
+        environment_array[index] = ctypes.cast(buffer, ctypes.c_char_p)
+
+    seccomp = _load_seccomp()
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.execve.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_char_p),
+    ]
+    libc.execve.restype = ctypes.c_int
     os.chdir(policy["cwd"])
-    os.execve(command[0], command, dict(policy["environment"]))
-    return 127
+    _set_rlimits(policy["rlimits"])
+    _apply_landlock(policy)
+    _apply_seccomp(
+        seccomp,
+        execve_path_address=ctypes.addressof(path_buffer),
+    )
+    libc.execve(
+        ctypes.cast(path_buffer, ctypes.c_char_p),
+        argument_array,
+        environment_array,
+    )
+    error_number = ctypes.get_errno()
+    raise OSError(error_number, os.strerror(error_number), command[0])
 
 
 if __name__ == "__main__":

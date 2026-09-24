@@ -66,6 +66,14 @@ def _search_call(**kwargs):
         return app.pipeline.search(**kwargs)
 
 
+def _graph_expand_call(**kwargs):
+    semaphore = getattr(app, "request_semaphore", None)
+    if semaphore is None:
+        return app.pipeline.graph_expand(**kwargs)
+    with semaphore:
+        return app.pipeline.graph_expand(**kwargs)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     dotenv.load_dotenv()
@@ -185,6 +193,27 @@ def search(
         f"graph_augment={effective_graph_augment} | {query}"
     )
     return results
+
+
+@app.post("/graph_expand")
+def graph_expand(
+    seeds: list[str] = Body(...),
+    intent: str = Body(...),
+    max_hops: int = Body(...),
+    top_k: int = Body(...),
+) -> dict:
+    t0 = time.time()
+    try:
+        results = _graph_expand_call(
+            seeds=seeds, intent=intent, max_hops=max_hops, top_k=top_k
+        )
+    except (GraphArtifactError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    log.info(
+        f"/graph_expand | {time.time() - t0:.2f}s | intent={intent} | "
+        f"hops={max_hops} | top_k={top_k} | seeds={seeds}"
+    )
+    return {"tool_name": "graph_expand", "results": results}
 
 
 @app.post("/search_with_profile")

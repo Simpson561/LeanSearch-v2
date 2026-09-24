@@ -21,6 +21,7 @@ from cuvs.neighbors import cagra
 
 from .deploy import choose_pipeline_devices
 from .graph.artifact import load_graph_artifact
+from .graph.local_expand import expand_declaration_graph
 from .graph.augment import CandidateScore, augment_candidates
 from .graph.config import GraphConfig
 from .standard_client import ResultData, SearchResult
@@ -113,6 +114,7 @@ class RetrievalPipeline:
         self._rerank_profile_local = threading.local()
         self._graph_artifact = None
         self._graph_artifact_path: Path | None = None
+        self._graph_reverse_adjacency = None
         self.startup_memory_log: dict[str, Any] = {}
 
         print(f"Loading vector database from {self.vectordb_dir}")
@@ -358,7 +360,29 @@ class RetrievalPipeline:
         if self._graph_artifact is None or self._graph_artifact_path != artifact_dir:
             self._graph_artifact = load_graph_artifact(artifact_dir)
             self._graph_artifact_path = artifact_dir
+            self._graph_reverse_adjacency = None
         return self._graph_artifact
+
+    def graph_expand(
+        self,
+        *,
+        seeds: list[str],
+        intent: str,
+        max_hops: int,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        artifact = self._get_graph_artifact(self.graph_config)
+        if self._graph_reverse_adjacency is None:
+            self._graph_reverse_adjacency = artifact.transition.transpose().tocsr()
+        return expand_declaration_graph(
+            artifact=artifact,
+            metadata=self.data,
+            reverse_adjacency=self._graph_reverse_adjacency,
+            seeds=seeds,
+            intent=intent,
+            max_hops=max_hops,
+            top_k=top_k,
+        )
 
     def _augment_with_graph(
         self,

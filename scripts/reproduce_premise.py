@@ -36,14 +36,14 @@ from tqdm.asyncio import tqdm_asyncio
 from leansearchv2 import StandardClient
 from leansearchv2.config import get
 from leansearchv2.eval.premise_metrics import KS, aggregate, score_one
-from leansearchv2.reasoning import Problem, ReasoningLLMs, run_reasoning
+from leansearchv2.reasoning import Problem, ReasoningLLMs, run_reasoning_budgeted
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BENCHMARK = REPO_ROOT / "benchmark" / "MathlibMPR.json"
 DEFAULT_OUTPUT = REPO_ROOT / "reports" / "premise"
 
-OUTPUT_TOP_K = 50  # paper reports k up to 50
+OUTPUT_TOP_K = 100  # paper protocol caps the variable-length output at 100
 
 
 log = logging.getLogger("reproduce_premise")
@@ -52,13 +52,14 @@ log = logging.getLogger("reproduce_premise")
 async def _run_one(
     row: dict,
     retriever: StandardClient,
-    llms: ReasoningLLMs,
     *,
     search_top_k: int,
     big_loop: int,
+    branch_budget: int,
     sem: asyncio.Semaphore,
 ) -> dict:
     async with sem:
+        branch_llms = [ReasoningLLMs.from_config() for _ in range(branch_budget)]
         problem = Problem(
             problem_id=row["id"],
             formal_statement=row["formal_statement"],
@@ -66,10 +67,10 @@ async def _run_one(
             informal_proof="",
         )
         try:
-            result = await run_reasoning(
+            result = await run_reasoning_budgeted(
                 problem,
                 retriever,
-                llms,
+                branch_llms,
                 search_top_k=search_top_k,
                 output_top_k=OUTPUT_TOP_K,
                 big_loop=big_loop,
@@ -79,6 +80,7 @@ async def _run_one(
             return {
                 "id": row["id"],
                 "error": f"{type(e).__name__}: {e}",
+                "branch_budget": branch_budget,
                 "retrieved": [],
                 "scores": score_one([], row["premise_group"]),
             }
@@ -99,6 +101,7 @@ async def run(
     parallelism: int,
     search_top_k: int,
     big_loop: int,
+    branch_budget: int,
     smoke: bool,
 ) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -108,13 +111,13 @@ async def run(
     log.info(f"benchmark: {len(bench)} problems")
 
     retriever = StandardClient(url=url)
-    llms = ReasoningLLMs.from_config()
     sem = asyncio.Semaphore(parallelism)
 
     tasks = [
         asyncio.create_task(_run_one(
-            row, retriever, llms,
-            search_top_k=search_top_k, big_loop=big_loop, sem=sem,
+            row, retriever,
+            search_top_k=search_top_k, big_loop=big_loop,
+            branch_budget=branch_budget, sem=sem,
         ))
         for row in bench
     ]
@@ -156,6 +159,8 @@ def main() -> int:
                         help="Per-subquery retrieve top-k (default: reasoning.search_top_k)")
     parser.add_argument("--big-loop", type=int, default=None,
                         help="Max judge re-plans (default: reasoning.big_loop)")
+    parser.add_argument("--branch-budget", type=int, default=None,
+                        help="Independent branches per problem (paper default: 2)")
     parser.add_argument("--smoke", action="store_true", help="Run only the first 3 problems")
     args = parser.parse_args()
 
@@ -167,6 +172,11 @@ def main() -> int:
     big_loop = args.big_loop if args.big_loop is not None else int(
         get("REASONING_BIG_LOOP", "reasoning", "big_loop", default=3)
     )
+    branch_budget = args.branch_budget if args.branch_budget is not None else int(
+        get("REASONING_BRANCH_BUDGET", "reasoning", "branch_budget", default=2)
+    )
+    if args.parallelism < 1 or branch_budget < 1:
+        parser.error("parallelism and branch-budget must be positive")
     return asyncio.run(run(
         url=url,
         benchmark_path=Path(args.benchmark),
@@ -174,6 +184,7 @@ def main() -> int:
         parallelism=args.parallelism,
         search_top_k=search_top_k,
         big_loop=big_loop,
+        branch_budget=branch_budget,
         smoke=args.smoke,
     ))
 

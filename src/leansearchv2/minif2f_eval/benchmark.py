@@ -11,24 +11,32 @@ from typing import Any
 from .schema import MiniF2FProblem
 
 
-DATASET_REVISION = "f4fc25ce830b0ecadc9e626827e8730bf74610c2"
-PINNED_PARQUET_SHA256 = {
-    "valid": "5840f19bebaea55d888ff9d64a408de2920573f491a27dd237a8a1e10ec6300b",
-    "test": "95cf852f61754d69800341c672752403dfae3173eb7b2c80da89a3ccea491101",
+DATASET_REVISION = (
+    "cat-searcher/70a1249ce240667f6bcdd1ccd62f847f0e065d57"
+    "+yangky11/5746b7d6c47855ce1294bed87329618ff7f1bc31-composite-v3"
+)
+PINNED_SOURCE_SHA256 = {
+    "valid": "c8ef00af217c29058c7eabdac9aa0e8234a44fdc91cd36758c055de670a7e9bb",
+    "test": "d961709d5e48efd6d55089c15cc49dee641509622420749c690424e6d6883f35",
 }
-PINNED_PARQUET_NAMES = {
-    "valid": "validation-00000-of-00001.parquet",
-    "test": "test-00000-of-00001.parquet",
+PINNED_SOURCE_NAMES = {
+    "valid": "valid.jsonl",
+    "test": "test.jsonl",
 }
 PINNED_SPLIT_COUNT = 244
-PINNED_COLUMNS = (
-    "id",
-    "split",
-    "formal_statement",
-    "header",
-    "nl_statement",
-    "nl_proof",
-)
+_COLUMN_ALIASES = {
+    "id": ("id",),
+    "split": ("split",),
+    "formal_statement": ("formal_statement",),
+    "header": ("header",),
+    # The proof-free composite and cat-searcher snapshots use the
+    # ``informal_*`` names; the earlier brando parquet snapshot used ``nl_*``.
+    # Normalize both at the loader boundary so the prompt-facing schema
+    # remains stable.
+    "nl_statement": ("nl_statement", "informal_stmt"),
+    "nl_proof": ("nl_proof", "informal_proof"),
+}
+PINNED_COLUMNS = tuple(_COLUMN_ALIASES)
 SAFE_COLUMNS = PINNED_COLUMNS[:-1]
 VALIDATION_SUBSET_SIZES = (5, 20, 50)
 
@@ -74,8 +82,43 @@ def _discover_split_files(root: Path, split: str) -> list[Path]:
     )
 
 
+def _resolved_columns(columns: Iterable[str]) -> dict[str, str]:
+    available = set(columns)
+    return {
+        canonical: next(alias for alias in aliases if alias in available)
+        for canonical, aliases in _COLUMN_ALIASES.items()
+        if any(alias in available for alias in aliases)
+    }
+
+
 def _missing_columns(columns: Iterable[str]) -> list[str]:
-    return sorted(set(PINNED_COLUMNS) - set(columns))
+    resolved = _resolved_columns(columns)
+    return sorted(set(PINNED_COLUMNS) - set(resolved))
+
+
+def _normalize_json_row(
+    value: Mapping[str, Any], location: str
+) -> dict[str, Any]:
+    missing = _missing_columns(value)
+    if missing:
+        raise ValueError(
+            f"MiniF2F row in {location} is missing columns: " + ", ".join(missing)
+        )
+
+    normalized: dict[str, Any] = {}
+    for canonical, aliases in _COLUMN_ALIASES.items():
+        present = [alias for alias in aliases if alias in value]
+        selected = present[0]
+        if any(value[alias] != value[selected] for alias in present[1:]):
+            raise ValueError(
+                f"MiniF2F row in {location} has conflicting aliases for "
+                f"{canonical!r}: " + ", ".join(present)
+            )
+        # The proof is schema-checked but deliberately never copied into the
+        # normalized row returned to callers.
+        if canonical in SAFE_COLUMNS:
+            normalized[canonical] = value[selected]
+    return normalized
 
 
 def _read_jsonl(paths: list[Path]) -> Iterable[tuple[dict[str, Any], str]]:
@@ -94,15 +137,8 @@ def _read_jsonl(paths: list[Path]) -> Iterable[tuple[dict[str, Any], str]]:
                     raise ValueError(
                         f"MiniF2F row in {path} line {line_number} must be an object"
                     )
-                missing = _missing_columns(value)
-                if missing:
-                    raise ValueError(
-                        f"MiniF2F row in {path} line {line_number} is missing columns: "
-                        + ", ".join(missing)
-                    )
-                # Deliberately copy only prompt-safe fields. ``nl_proof`` is
-                # checked as part of the pinned schema and discarded here.
-                yield ({name: value[name] for name in SAFE_COLUMNS}, f"{path}:{line_number}")
+                location = f"{path}:{line_number}"
+                yield (_normalize_json_row(value, location), location)
 
 
 def _read_parquet(paths: list[Path]) -> Iterable[tuple[dict[str, Any], str]]:
@@ -115,15 +151,20 @@ def _read_parquet(paths: list[Path]) -> Iterable[tuple[dict[str, Any], str]]:
 
     for path in paths:
         parquet_file = parquet.ParquetFile(path)
-        missing = _missing_columns(parquet_file.schema.names)
+        resolved = _resolved_columns(parquet_file.schema.names)
+        missing = sorted(set(PINNED_COLUMNS) - set(resolved))
         if missing:
             raise ValueError(
                 f"MiniF2F parquet file {path} is missing columns: " + ", ".join(missing)
             )
-        # Never materialize the private ``nl_proof`` column.
-        rows = parquet_file.read(columns=list(SAFE_COLUMNS)).to_pylist()
+        # Never materialize either spelling of the private proof column.
+        safe_source_columns = [resolved[name] for name in SAFE_COLUMNS]
+        rows = parquet_file.read(columns=safe_source_columns).to_pylist()
         for row_number, row in enumerate(rows):
-            yield (row, f"{path}:row {row_number}")
+            normalized = {
+                canonical: row[resolved[canonical]] for canonical in SAFE_COLUMNS
+            }
+            yield (normalized, f"{path}:row {row_number}")
 
 
 def _read_rows(paths: list[Path]) -> Iterable[tuple[dict[str, Any], str]]:
@@ -212,6 +253,17 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _jsonl_nonempty_line_count(path: Path) -> int:
+    """Count JSONL records without decoding or parsing any row content."""
+
+    count = 0
+    with path.open("rb") as handle:
+        for line in handle:
+            if line.strip():
+                count += 1
+    return count
+
+
 def _relative_source_path(path: Path, root: Path) -> str:
     if root.is_file():
         return root.name
@@ -241,6 +293,110 @@ def _split_manifest(root: Path, split: str) -> dict[str, Any]:
     }
 
 
+def split_source_attestation(root: str | Path, split: str) -> dict[str, Any]:
+    """Identify split files without materializing any benchmark rows.
+
+    This is the only test-split operation permitted before the protocol is
+    frozen.  File bytes may be streamed into SHA-256 and parquet footer
+    metadata may be inspected, but no columns (especially ``nl_proof``) are
+    read.  Keeping this separate from :func:`load_minif2f` makes the freeze
+    boundary straightforward to audit and unit test.
+    """
+
+    normalized_split = _normalize_split(split)
+    dataset_root = Path(root)
+    paths = _discover_split_files(dataset_root, normalized_split)
+    source_files: list[dict[str, Any]] = []
+    for path in paths:
+        row_count: int | None = None
+        row_count_method: str | None = None
+        if path.suffix.lower() == ".parquet":
+            try:
+                import pyarrow.parquet as parquet
+            except ImportError as exc:  # pragma: no cover - environment dependent
+                raise RuntimeError(
+                    "attesting the pinned MiniF2F parquet snapshot requires pyarrow"
+                ) from exc
+            # ParquetFile reads the footer only; it does not materialize rows.
+            row_count = int(parquet.ParquetFile(path).metadata.num_rows)
+            row_count_method = "parquet_footer"
+        elif path.suffix.lower() == ".jsonl":
+            # A line count streams raw bytes only.  In particular it neither
+            # decodes JSON nor exposes the test split's informal proof field.
+            row_count = _jsonl_nonempty_line_count(path)
+            row_count_method = "jsonl_nonempty_line_count"
+        source_files.append(
+            {
+                "path": _relative_source_path(path, dataset_root),
+                "size_bytes": path.stat().st_size,
+                "sha256": _file_sha256(path),
+                "row_count_from_metadata": row_count,
+                "row_count_method": row_count_method,
+            }
+        )
+    return {
+        "split": normalized_split,
+        "rows_materialized": False,
+        "source_files": source_files,
+    }
+
+
+def validation_manifest(root: str | Path) -> dict[str, Any]:
+    """Return validation identities plus a non-row-reading test attestation.
+
+    Unlike :func:`dataset_manifest`, this function never calls
+    :func:`load_minif2f` for the test split.  Staged validation, audits, and
+    freezing must use this API so test examples cannot accidentally become
+    prompt- or tuning-visible before the frozen-config gate.
+    """
+
+    dataset_root = Path(root)
+    valid = _split_manifest(dataset_root, "valid")
+    valid_ids = valid["problem_ids"]
+    subsets: dict[str, dict[str, Any]] = {}
+    for size in VALIDATION_SUBSET_SIZES:
+        ids = valid_ids[:size]
+        subsets[str(size)] = {
+            "count": len(ids),
+            "problem_ids": ids,
+            "problem_ids_sha256": _canonical_sha256(ids),
+        }
+    subsets["full"] = {
+        "count": len(valid_ids),
+        "problem_ids": valid_ids,
+        "problem_ids_sha256": _canonical_sha256(valid_ids),
+    }
+    test_attestation = split_source_attestation(dataset_root, "test")
+    valid_attested = (
+        valid["count"] == PINNED_SPLIT_COUNT
+        and len(valid["source_files"]) == 1
+        and Path(valid["source_files"][0]["path"]).name
+        == PINNED_SOURCE_NAMES["valid"]
+        and valid["source_files"][0]["sha256"] == PINNED_SOURCE_SHA256["valid"]
+    )
+    test_files = test_attestation["source_files"]
+    test_attested = (
+        len(test_files) == 1
+        and Path(test_files[0]["path"]).name == PINNED_SOURCE_NAMES["test"]
+        and test_files[0]["sha256"] == PINNED_SOURCE_SHA256["test"]
+        and test_files[0]["row_count_from_metadata"] == PINNED_SPLIT_COUNT
+    )
+    revision_attested = valid_attested and test_attested
+    return {
+        "schema_version": 1,
+        "dataset_revision": DATASET_REVISION if revision_attested else None,
+        "expected_dataset_revision": DATASET_REVISION,
+        "revision_attested": revision_attested,
+        "pinned_source_sha256": dict(PINNED_SOURCE_SHA256),
+        "splits": {
+            "valid": valid,
+            "test_source_attestation": test_attestation,
+        },
+        "validation_subsets": subsets,
+        "test_rows_materialized": False,
+    }
+
+
 def dataset_manifest(root: str | Path) -> dict[str, Any]:
     """Return reproducible split identities and fixed validation prefixes."""
 
@@ -267,9 +423,9 @@ def dataset_manifest(root: str | Path) -> dict[str, Any]:
         splits[split]["count"] == PINNED_SPLIT_COUNT
         and len(splits[split]["source_files"]) == 1
         and Path(splits[split]["source_files"][0]["path"]).name
-        == PINNED_PARQUET_NAMES[split]
+        == PINNED_SOURCE_NAMES[split]
         and splits[split]["source_files"][0]["sha256"]
-        == PINNED_PARQUET_SHA256[split]
+        == PINNED_SOURCE_SHA256[split]
         for split in ("valid", "test")
     )
     return {
@@ -277,7 +433,7 @@ def dataset_manifest(root: str | Path) -> dict[str, Any]:
         "dataset_revision": DATASET_REVISION if revision_attested else None,
         "expected_dataset_revision": DATASET_REVISION,
         "revision_attested": revision_attested,
-        "pinned_parquet_sha256": dict(PINNED_PARQUET_SHA256),
+        "pinned_source_sha256": dict(PINNED_SOURCE_SHA256),
         "splits": splits,
         "validation_subsets": subsets,
     }

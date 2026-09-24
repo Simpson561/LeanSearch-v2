@@ -1,0 +1,53 @@
+# MathlibMPR paper-aligned reasoning evaluation with Gemini 3.1 Pro.
+# Standard LeanSearch v2 control: HIGH thinking, no web search, filter=30.
+
+paths:
+  cuvs_db: /data2/Simpson/lean_graph_search/LeanSearch-v2/data/cuvs/mathlib-v4.28.0-rc1
+
+models:
+  embedder: /data2/Simpson/models/Qwen3-Embedding-8B
+  reranker: /data2/Simpson/models/Qwen3-Reranker-8B
+
+serve:
+  num_gpus: 2
+  gpu_memory_utilization: 0.9
+  device_policy: multi_gpu
+  max_rerank_batch_size: 8
+  max_concurrent_requests: 2
+  request_queue_enabled: true
+  embedding_dtype: bfloat16
+
+retriever:
+  url: http://127.0.0.1:18003
+  timeout_s: 600
+
+llm:
+  gemini31pro_vertex:
+    provider: gemini_vertex
+    project_id: brcl-cstm-r-seas-cs-alpha
+    region: global
+    model: gemini-3.1-pro-preview-customtools
+    credentials_file: /home/simpson561/.config/gcloud/application_default_credentials.json
+    thinking_level: HIGH
+    enable_google_search: false
+    top_p: 1.0
+    max_tokens: 65536
+    seed: 20260806
+    timeout_s: 3600
+    max_retries: 3
+
+reasoning:
+  search_top_k: 30
+  filter_max_docs: 30
+  output_top_k: 100
+  big_loop: 3
+  branch_budget: 2
+  parallelism: 3
+  sketch_llm: gemini31pro_vertex
+  filter_llm: gemini31pro_vertex
+  judge_llm: gemini31pro_vertex
+
+graph:
+  graph_augment: false
+  reranker_required: true
+  rank_fusion: none

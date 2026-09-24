@@ -164,6 +164,70 @@ class GraphCoreTests(unittest.TestCase):
                 "disabled_by_zero_weight",
             )
 
+    def test_reverse_dependencies_penalize_hubs_and_prefer_theorems(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            metadata_path = root / "metadata.pkl"
+            output_dir = root / "graph"
+            records = [
+                {
+                    "name": ["UseTheorem"],
+                    "kind": "theorem",
+                    "isProp": True,
+                    "typeReferences": [["Hub"]],
+                },
+                {
+                    "name": ["UseDefinition"],
+                    "kind": "definition",
+                    "isProp": False,
+                    "typeReferences": [["Hub"]],
+                },
+                {
+                    "name": ["SoloTheorem"],
+                    "kind": "theorem",
+                    "isProp": True,
+                    "typeReferences": [["Solo"]],
+                },
+                {"name": ["Hub"], "kind": "definition", "isProp": False},
+                {"name": ["Solo"], "kind": "definition", "isProp": False},
+            ]
+            with metadata_path.open("wb") as f:
+                pickle.dump({"data": records}, f)
+
+            artifact = build_graph_artifact(
+                metadata_path,
+                output_dir,
+                GraphConfig(
+                    reverse_dependency_hub_penalty="log2",
+                    reverse_dependency_theorem_like_weight=1.0,
+                    reverse_dependency_non_theorem_weight=0.25,
+                    edge_weights=GraphEdgeWeights(
+                        dep=1.0,
+                        rev_dep=0.3,
+                        same_module=0.0,
+                    ),
+                ),
+            )
+
+            hub = artifact.name_to_node["Hub"]
+            solo = artifact.name_to_node["Solo"]
+            theorem = artifact.name_to_node["UseTheorem"]
+            definition = artifact.name_to_node["UseDefinition"]
+            solo_theorem = artifact.name_to_node["SoloTheorem"]
+            self.assertAlmostEqual(artifact.adjacency[solo][solo_theorem], 0.3)
+            self.assertAlmostEqual(
+                artifact.adjacency[hub][theorem],
+                0.3 / np.log2(3.0),
+            )
+            self.assertAlmostEqual(
+                artifact.adjacency[hub][definition],
+                0.25 * artifact.adjacency[hub][theorem],
+            )
+            policy = artifact.edge_stats["reverse_dependency_policy"]
+            self.assertEqual(policy["hub_penalty"], "log2")
+            self.assertEqual(policy["theorem_like_edge_count"], 2)
+            self.assertEqual(policy["non_theorem_edge_count"], 1)
+
     def test_build_graph_artifact_uses_additional_dependency_fields(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -406,6 +470,68 @@ class GraphCoreTests(unittest.TestCase):
             self.assertIn(artifact.name_to_node["A"], artifact.adjacency[artifact.name_to_node["B"]])
             hub = artifact.name_to_node["Hub"]
             self.assertFalse(any(hub in neighbors for neighbors in artifact.adjacency))
+
+    def test_theorem_value_references_are_opt_in_direct_edges_with_exclusions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            records_path = root / "records.jsonl"
+            records = [
+                {
+                    "name": "AllowedTheorem",
+                    "kind": "theorem",
+                    "isProp": True,
+                    "typeReferences": ["TypeOnly"],
+                    "valueReferences": ["ProofOnly", "TypeOnly"],
+                },
+                {
+                    "name": "HeldOutTarget",
+                    "kind": "lemma",
+                    "isProp": True,
+                    "valueReferences": ["ProofOnly"],
+                },
+                {"name": "TypeOnly", "kind": "definition"},
+                {"name": "ProofOnly", "kind": "theorem", "isProp": True},
+            ]
+            records_path.write_text(
+                "\n".join(json.dumps(record) for record in records) + "\n",
+                encoding="utf-8",
+            )
+
+            baseline = build_graph_artifact(
+                records_path,
+                root / "baseline",
+                GraphConfig(
+                    edge_weights=GraphEdgeWeights(
+                        dep=1.0, rev_dep=0.0, same_module=0.0
+                    )
+                ),
+            )
+            variant = build_graph_artifact(
+                records_path,
+                root / "variant",
+                GraphConfig(
+                    include_theorem_value_references=True,
+                    theorem_value_reference_weight=0.5,
+                    excluded_proof_dependency_source_names=("HeldOutTarget", "Absent"),
+                    edge_weights=GraphEdgeWeights(
+                        dep=1.0, rev_dep=0.0, same_module=0.0
+                    ),
+                ),
+            )
+
+            allowed = variant.name_to_node["AllowedTheorem"]
+            held_out = variant.name_to_node["HeldOutTarget"]
+            proof_only = variant.name_to_node["ProofOnly"]
+            self.assertNotIn(proof_only, baseline.adjacency[allowed])
+            self.assertAlmostEqual(variant.adjacency[allowed][proof_only], 0.5)
+            self.assertNotIn(proof_only, variant.adjacency[held_out])
+            self.assertEqual(variant.edge_stats["edge_counts"]["proof_dep"], 1)
+            policy = variant.edge_stats["proof_dependency_policy"]
+            self.assertEqual(policy["candidate_source_count"], 2)
+            self.assertEqual(policy["excluded_source_name_count_requested"], 2)
+            self.assertEqual(policy["excluded_source_name_count_matched"], 1)
+            self.assertEqual(policy["excluded_reference_item_count"], 1)
+            self.assertEqual(policy["excluded_source_names_absent"], ["Absent"])
 
     def test_sparse_pagerank_matches_list_pagerank(self) -> None:
         adjacency = [{1: 2.0, 2: 1.0}, {2: 1.0}, {}]

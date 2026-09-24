@@ -72,7 +72,13 @@ class GraphConfig:
     dependency_idf_fields: tuple[str, ...] = ()
     dependency_hub_max_frequency: int | None = None
     dependency_additive_fields: bool = False
+    include_theorem_value_references: bool = False
+    theorem_value_reference_weight: float = 1.0
+    excluded_proof_dependency_source_names: tuple[str, ...] = ()
     generated_declaration_weight: float = 1.0
+    reverse_dependency_hub_penalty: str = "none"
+    reverse_dependency_theorem_like_weight: float = 1.0
+    reverse_dependency_non_theorem_weight: float = 1.0
     graph_edge_profile: str = "dep_only"
     graph_seed_top_n: int | None = None
     ppr_restart_prob: float | None = None
@@ -104,7 +110,12 @@ class GraphConfig:
             artifact_dir = Path(payload["artifact_dir"])
             payload["artifact_dir"] = artifact_dir if artifact_dir.is_absolute() else _REPO_ROOT / artifact_dir
         payload["edge_weights"] = GraphEdgeWeights.from_dict(payload.get("edge_weights"))
-        for key in ("dependency_fields", "dependency_idf_fields", "text_reference_fields"):
+        for key in (
+            "dependency_fields",
+            "dependency_idf_fields",
+            "text_reference_fields",
+            "excluded_proof_dependency_source_names",
+        ):
             if key in payload and payload[key] is not None and not isinstance(payload[key], tuple):
                 payload[key] = tuple(payload[key])
         if payload.get("dependency_field_weights") is not None:

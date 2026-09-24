@@ -6,6 +6,20 @@ entries together with the orchestration metadata (`status`, `big_loop_count`,
 `steps`, etc.).
 """
 
-from .run import Problem, ReasoningLLMs, ReasoningResult, run_reasoning
+from .run import (
+    BudgetedReasoningResult,
+    Problem,
+    ReasoningLLMs,
+    ReasoningResult,
+    run_reasoning,
+    run_reasoning_budgeted,
+)
 
-__all__ = ["Problem", "ReasoningLLMs", "ReasoningResult", "run_reasoning"]
+__all__ = [
+    "BudgetedReasoningResult",
+    "Problem",
+    "ReasoningLLMs",
+    "ReasoningResult",
+    "run_reasoning",
+    "run_reasoning_budgeted",
+]

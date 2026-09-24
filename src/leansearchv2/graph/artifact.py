@@ -98,6 +98,8 @@ def _as_ref_list(value: Any) -> list[Any]:
 def _structured_reference_items(
     record: dict[str, Any],
     fields: tuple[str, ...] | None = None,
+    *,
+    include_theorem_value_references: bool = False,
 ) -> list[tuple[str, Any]]:
     selected = set(fields or DEPENDENCY_FIELDS)
     refs: list[tuple[str, Any]] = []
@@ -106,7 +108,9 @@ def _structured_reference_items(
             refs.extend((field, ref) for ref in _as_ref_list(record.get(field)))
     if "typeReferences" in selected:
         refs.extend(("typeReferences", ref) for ref in _as_ref_list(record.get("typeReferences")))
-    if "valueReferences" in selected and not _is_prop(record):
+    if "valueReferences" in selected and (
+        not _is_prop(record) or include_theorem_value_references
+    ):
         refs.extend(("valueReferences", ref) for ref in _as_ref_list(record.get("valueReferences")))
     return refs
 
@@ -165,6 +169,35 @@ def _graph_artifact_type(dependency_source: str, structured_edges: int, text_edg
 def _is_theorem_like(record: dict[str, Any]) -> bool:
     kind = str(record.get("kind") or "").lower()
     return bool(record.get("isProp") is True or "theorem" in kind or "lemma" in kind)
+
+
+def _reverse_dependency_weight(
+    *,
+    base_weight: float,
+    reference_frequency: int,
+    target_is_theorem_like: bool,
+    hub_penalty: str,
+    theorem_like_weight: float,
+    non_theorem_weight: float,
+) -> float:
+    """Weight an edge from a referenced declaration to one of its users.
+
+    ``log2`` discounts reverse fan-out from dependency hubs while leaving a
+    declaration referenced by only one source unchanged.  The declaration-kind
+    multiplier acts on the reverse edge destination, so theorem/lemma users can
+    be preferred without deleting definitions and instances from the graph.
+    """
+
+    if hub_penalty == "none":
+        hub_factor = 1.0
+    elif hub_penalty == "log2":
+        hub_factor = 1.0 / math.log2(max(1, reference_frequency) + 1.0)
+    else:
+        raise GraphArtifactError(
+            "reverse_dependency_hub_penalty must be one of: none, log2"
+        )
+    kind_factor = theorem_like_weight if target_is_theorem_like else non_theorem_weight
+    return float(base_weight * hub_factor * kind_factor)
 
 
 def _ordered_unique_targets(refs: list[Any], *, source: int, name_to_node: dict[str, int]) -> list[int]:
@@ -287,6 +320,7 @@ def build_graph_artifact(
     edge_types: dict[tuple[int, int], set[str]] = defaultdict(set)
     edge_counts: dict[str, int] = {
         "dep": 0,
+        "proof_dep": 0,
         "rev_dep": 0,
         "same_module": 0,
         "semantic_knn": 0,
@@ -297,6 +331,10 @@ def build_graph_artifact(
     selected_dependency_fields = tuple(field for field in cfg.dependency_fields if field in DEPENDENCY_FIELDS)
     dependency_field_weights = {str(k): float(v) for k, v in cfg.dependency_field_weights.items()}
     dependency_idf_fields = set(cfg.dependency_idf_fields)
+    excluded_proof_source_names = set(cfg.excluded_proof_dependency_source_names)
+    matched_excluded_proof_source_names = {
+        name for name in excluded_proof_source_names if name in name_to_node
+    }
     target_reference_frequency: Counter[int] = Counter()
     field_target_reference_frequency: dict[str, Counter[int]] = {
         field: Counter() for field in DEPENDENCY_FIELDS
@@ -304,7 +342,15 @@ def build_graph_artifact(
     for source, record in enumerate(records):
         source_targets: set[int] = set()
         field_source_targets: dict[str, set[int]] = defaultdict(set)
-        for field, ref in _structured_reference_items(record, selected_dependency_fields):
+        source_name = node_names[source]
+        for field, ref in _structured_reference_items(
+            record,
+            selected_dependency_fields,
+            include_theorem_value_references=cfg.include_theorem_value_references,
+        ):
+            is_proof_dependency = field == "valueReferences" and _is_theorem_like(record)
+            if is_proof_dependency and source_name in excluded_proof_source_names:
+                continue
             target = name_to_node.get(_ref_name(ref))
             if target is None or target == source:
                 continue
@@ -327,8 +373,10 @@ def build_graph_artifact(
     generated_target_count = sum(1 for value in generated_flags if value is True)
     generated_penalty = float(cfg.generated_declaration_weight)
 
-    def dependency_weight(field: str, target: int) -> float:
+    def dependency_weight(field: str, target: int, *, is_proof_dependency: bool) -> float:
         value = weights.dep * dependency_field_weights.get(field, 1.0)
+        if is_proof_dependency:
+            value *= cfg.theorem_value_reference_weight
         if field in dependency_idf_fields:
             df = field_target_reference_frequency.get(field, Counter()).get(target, 0)
             value *= math.log((len(records) + 1.0) / (df + 1.0))
@@ -344,8 +392,26 @@ def build_graph_artifact(
     text_reference_edges = 0
     dependency_hub_filtered_edges = 0
     generated_penalized_edges = 0
+    reverse_theorem_like_edges = 0
+    reverse_non_theorem_edges = 0
+    reverse_edge_weight_values: list[float] = []
+    proof_dependency_candidate_source_count = 0
+    proof_dependency_candidate_item_count = 0
+    proof_dependency_excluded_item_count = 0
+    proof_dependency_weight_values: list[float] = []
     text_reference_lookup = _build_text_reference_lookup(node_names) if cfg.infer_text_references else {}
     for source, record in enumerate(records):
+        source_name = node_names[source]
+        if (
+            cfg.include_theorem_value_references
+            and _is_theorem_like(record)
+            and _as_ref_list(record.get("valueReferences"))
+        ):
+            proof_dependency_candidate_source_count += 1
+            item_count = len(_as_ref_list(record.get("valueReferences")))
+            proof_dependency_candidate_item_count += item_count
+            if source_name in excluded_proof_source_names:
+                proof_dependency_excluded_item_count += item_count
         has_reference_field = False
         for field in selected_dependency_fields:
             if field in record:
@@ -357,7 +423,14 @@ def build_graph_artifact(
 
         seen_targets: set[int] = set()
         seen_field_targets: set[tuple[str, int]] = set()
-        for field, ref in _structured_reference_items(record, selected_dependency_fields):
+        for field, ref in _structured_reference_items(
+            record,
+            selected_dependency_fields,
+            include_theorem_value_references=cfg.include_theorem_value_references,
+        ):
+            is_proof_dependency = field == "valueReferences" and _is_theorem_like(record)
+            if is_proof_dependency and source_name in excluded_proof_source_names:
+                continue
             target = name_to_node.get(_ref_name(ref))
             if target is None:
                 continue
@@ -371,14 +444,50 @@ def build_graph_artifact(
                 seen_field_targets.add(field_target)
             elif target in seen_targets:
                 continue
-            weight = dependency_weight(field, target)
+            weight = dependency_weight(
+                field,
+                target,
+                is_proof_dependency=is_proof_dependency,
+            )
             if generated_flags[target] is True and generated_penalty != 1.0:
                 generated_penalized_edges += 1
-            if _add_edge(adjacency, edge_types, edge_counts, source, target, weight, "dep"):
+            edge_type = "proof_dep" if is_proof_dependency else "dep"
+            if _add_edge(
+                adjacency,
+                edge_types,
+                edge_counts,
+                source,
+                target,
+                weight,
+                edge_type,
+            ):
                 structured_dependency_edges += 1
                 dependency_field_edge_counts[field] += 1
+                if is_proof_dependency:
+                    proof_dependency_weight_values.append(weight)
             if target not in seen_targets:
-                _add_edge(adjacency, edge_types, edge_counts, target, source, weights.rev_dep, "rev_dep")
+                reverse_weight = _reverse_dependency_weight(
+                    base_weight=weights.rev_dep,
+                    reference_frequency=target_reference_frequency[target],
+                    target_is_theorem_like=_is_theorem_like(record),
+                    hub_penalty=cfg.reverse_dependency_hub_penalty,
+                    theorem_like_weight=cfg.reverse_dependency_theorem_like_weight,
+                    non_theorem_weight=cfg.reverse_dependency_non_theorem_weight,
+                )
+                if _add_edge(
+                    adjacency,
+                    edge_types,
+                    edge_counts,
+                    target,
+                    source,
+                    reverse_weight,
+                    "rev_dep",
+                ):
+                    reverse_edge_weight_values.append(reverse_weight)
+                    if _is_theorem_like(record):
+                        reverse_theorem_like_edges += 1
+                    else:
+                        reverse_non_theorem_edges += 1
             seen_targets.add(target)
 
         if cfg.infer_text_references:
@@ -396,7 +505,28 @@ def build_graph_artifact(
                 seen_targets.add(target)
                 if _add_edge(adjacency, edge_types, edge_counts, source, target, weights.dep, "dep"):
                     text_reference_edges += 1
-                _add_edge(adjacency, edge_types, edge_counts, target, source, weights.rev_dep, "rev_dep")
+                reverse_weight = _reverse_dependency_weight(
+                    base_weight=weights.rev_dep,
+                    reference_frequency=target_reference_frequency[target],
+                    target_is_theorem_like=_is_theorem_like(record),
+                    hub_penalty=cfg.reverse_dependency_hub_penalty,
+                    theorem_like_weight=cfg.reverse_dependency_theorem_like_weight,
+                    non_theorem_weight=cfg.reverse_dependency_non_theorem_weight,
+                )
+                if _add_edge(
+                    adjacency,
+                    edge_types,
+                    edge_counts,
+                    target,
+                    source,
+                    reverse_weight,
+                    "rev_dep",
+                ):
+                    reverse_edge_weight_values.append(reverse_weight)
+                    if _is_theorem_like(record):
+                        reverse_theorem_like_edges += 1
+                    else:
+                        reverse_non_theorem_edges += 1
 
     same_module_edge_generation = "disabled_by_zero_weight"
     same_module_large_modules_capped = 0
@@ -482,6 +612,30 @@ def build_graph_artifact(
         "dependency_field_weights": dependency_field_weights,
         "dependency_idf_fields": sorted(dependency_idf_fields),
         "dependency_additive_fields": cfg.dependency_additive_fields,
+        "proof_dependency_policy": {
+            "enabled": cfg.include_theorem_value_references,
+            "source_kinds": "theorem/lemma/Prop-like declarations",
+            "reference_field": "valueReferences",
+            "edge_type": "proof_dep",
+            "weight_multiplier": cfg.theorem_value_reference_weight,
+            "candidate_source_count": proof_dependency_candidate_source_count,
+            "candidate_reference_item_count": proof_dependency_candidate_item_count,
+            "added_edge_count": edge_counts["proof_dep"],
+            "edge_weight_quantiles": _edge_weight_quantiles(
+                proof_dependency_weight_values
+            ),
+            "excluded_source_name_count_requested": len(excluded_proof_source_names),
+            "excluded_source_name_count_matched": len(
+                matched_excluded_proof_source_names
+            ),
+            "excluded_source_names_matched": sorted(
+                matched_excluded_proof_source_names
+            ),
+            "excluded_source_names_absent": sorted(
+                excluded_proof_source_names - matched_excluded_proof_source_names
+            ),
+            "excluded_reference_item_count": proof_dependency_excluded_item_count,
+        },
         "records_with_reference_fields": records_with_reference_fields,
         "missing_reference_fields": len(records) - records_with_reference_fields,
         "dependency_field_counts": dependency_field_counts,
@@ -522,6 +676,21 @@ def build_graph_artifact(
         "same_module_module_count": same_module_module_count,
         "same_module_large_modules_capped": same_module_large_modules_capped,
         "reverse_edge_count": edge_counts["rev_dep"],
+        "reverse_dependency_policy": {
+            "hub_penalty": cfg.reverse_dependency_hub_penalty,
+            "hub_penalty_formula": (
+                "1/log2(reference_frequency+1)"
+                if cfg.reverse_dependency_hub_penalty == "log2"
+                else "1"
+            ),
+            "theorem_like_weight": cfg.reverse_dependency_theorem_like_weight,
+            "non_theorem_weight": cfg.reverse_dependency_non_theorem_weight,
+            "theorem_like_edge_count": reverse_theorem_like_edges,
+            "non_theorem_edge_count": reverse_non_theorem_edges,
+            "reverse_edge_weight_quantiles": _edge_weight_quantiles(
+                reverse_edge_weight_values
+            ),
+        },
         "same_module_edge_generation": same_module_edge_generation,
         "co_premise_edge_generation": co_premise_edge_generation,
         "co_premise_edge_count": edge_counts["co_premise"],

@@ -1,0 +1,56 @@
+# MathlibMPR reasoning-mode evaluation with Claude Sonnet 5 on Vertex AI.
+# Authentication uses Google Cloud Application Default Credentials.
+
+paths:
+  cuvs_db: /data2/Simpson/lean_graph_search/LeanSearch-v2/data/cuvs/mathlib-v4.28.0-rc1
+
+models:
+  embedder: /data2/Simpson/models/Qwen3-Embedding-8B
+  reranker: /data2/Simpson/models/Qwen3-Reranker-8B
+
+serve:
+  num_gpus: 2
+  gpu_memory_utilization: 0.9
+  device_policy: multi_gpu
+  max_rerank_batch_size: 8
+  max_concurrent_requests: 1
+  request_queue_enabled: true
+  embedding_dtype: bfloat16
+
+retriever:
+  url: http://127.0.0.1:18003
+  timeout_s: 600
+
+llm:
+  sonnet5_vertex:
+    provider: anthropic_vertex
+    project_id: brcl-cstm-r-seas-cs-alpha
+    region: global
+    model: claude-sonnet-5
+    # Claude Sonnet 5 has adaptive thinking enabled by default. Keep it
+    # explicit for reproducibility and use the model's full output allowance:
+    # thinking tokens and the final text share this max_tokens budget.
+    thinking:
+      type: adaptive
+      display: omitted
+    output_config:
+      effort: high
+    max_tokens: 128000
+    timeout_s: 3600
+    max_retries: 3
+
+reasoning:
+  search_top_k: 30
+  output_top_k: 100
+  big_loop: 3
+  # Paper Table 2 runs two independent branches per problem. This is distinct
+  # from problem-level parallelism below.
+  branch_budget: 2
+  parallelism: 1
+  sketch_llm: sonnet5_vertex
+  filter_llm: sonnet5_vertex
+  judge_llm: sonnet5_vertex
+
+graph:
+  graph_augment: false
+  reranker_required: true

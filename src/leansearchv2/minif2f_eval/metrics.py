@@ -79,7 +79,6 @@ def _prefix_outcomes(records: Sequence[RecordLike], k: int) -> dict[ProblemKey, 
 def _prefix_outcomes_validated(
     records: Sequence[RecordLike], k: int
 ) -> dict[ProblemKey, bool]:
-
     outcomes: dict[ProblemKey, bool] = {}
     for key, problem_records in _group_records(records).items():
         prefix: dict[int, RecordLike] = {}
@@ -93,9 +92,6 @@ def _prefix_outcomes_validated(
                 raise ValueError(f"duplicate sample index {sample_index} for {key}")
             prefix[sample_index] = record
 
-        missing = sorted(set(range(k)) - set(prefix))
-        if missing:
-            raise ValueError(f"missing sample indices {missing} for {key} at pass@{k}")
         incomplete = [
             index
             for index, record in prefix.items()
@@ -103,7 +99,18 @@ def _prefix_outcomes_validated(
         ]
         if incomplete:
             raise ValueError(f"incomplete sample indices {sorted(incomplete)} for {key}")
-        outcomes[key] = any(bool(_field(record, "success")) for record in prefix.values())
+
+        indices = sorted(prefix)
+        expected_contiguous = list(range(len(indices)))
+        if indices != expected_contiguous:
+            missing = sorted(set(range(indices[-1] + 1)) - set(indices)) if indices else [0]
+            raise ValueError(f"missing sample indices {missing} for {key} at pass@{k}")
+
+        solved = any(bool(_field(record, "success")) for record in prefix.values())
+        if not solved and len(indices) < k:
+            missing = list(range(len(indices), k))
+            raise ValueError(f"missing sample indices {missing} for {key} at pass@{k}")
+        outcomes[key] = solved
     return outcomes
 
 
@@ -218,10 +225,15 @@ def aggregate_per_problem(records: Sequence[RecordLike]) -> dict[str, dict[str, 
             for record in successful
         ]
         completed_samples = len(problem_records)
+        first_success = (
+            min(int(_field(record, "sample_index")) for record in successful)
+            if successful
+            else None
+        )
         success_by_k = {
-            str(k): any(bool(_field(record, "success")) for record in problem_records[:k])
+            str(k): first_success is not None and first_success < k
             for k in PASS_K_VALUES
-            if k <= completed_samples
+            if k <= completed_samples or first_success is not None
         }
         timed_out_attempts = sum(bool(_field(record, "timed_out")) for record in problem_records)
         output[problem_id] = {
@@ -229,11 +241,7 @@ def aggregate_per_problem(records: Sequence[RecordLike]) -> dict[str, dict[str, 
             "problem_key": [split, problem_id],
             "split": split,
             "solved": bool(successful),
-            "first_success_sample_index": (
-                min(int(_field(record, "sample_index")) for record in successful)
-                if successful
-                else None
-            ),
+            "first_success_sample_index": first_success,
             "sample_count": completed_samples,
             "success_by_k": success_by_k,
             "compiler_calls": sum(int(_field(record, "compiler_calls", 0)) for record in problem_records),
@@ -275,16 +283,13 @@ def _paired_outcomes(
             "paired problem sets differ: "
             f"missing_candidate={missing_candidate}, missing_reference={missing_reference}"
         )
-    reference_seeds = _sample_seeds(reference_validated)
-    candidate_seeds = _sample_seeds(candidate_validated)
-    if set(reference_seeds) != set(candidate_seeds):
-        missing_candidate = sorted(set(reference_seeds) - set(candidate_seeds))
-        missing_reference = sorted(set(candidate_seeds) - set(reference_seeds))
-        raise ValueError(
-            "paired sample sets differ: "
-            f"missing_candidate={missing_candidate}, missing_reference={missing_reference}"
-        )
-    for sample_key in sorted(reference_seeds):
+    reference_seeds = _sample_seeds(reference_validated, k=k)
+    candidate_seeds = _sample_seeds(candidate_validated, k=k)
+    # Exact early stopping legitimately gives paired systems different tail
+    # lengths.  The deterministic seed contract therefore applies to every
+    # sample both systems actually ran; each side's prefix validity above
+    # proves that any absent tail cannot change its pass@k outcome.
+    for sample_key in sorted(set(reference_seeds) & set(candidate_seeds)):
         if reference_seeds[sample_key] != candidate_seeds[sample_key]:
             raise ValueError(
                 f"paired seed mismatch for {sample_key}: "
@@ -295,10 +300,14 @@ def _paired_outcomes(
 
 def _sample_seeds(
     records: Sequence[RecordLike],
+    *,
+    k: int | None = None,
 ) -> dict[tuple[str, str, int], int]:
     seeds: dict[tuple[str, str, int], int] = {}
     for record in records:
         sample_index = int(_field(record, "sample_index", -1))
+        if k is not None and sample_index >= k:
+            continue
         seed = _field(record, "seed")
         if seed is None:
             raise ValueError(f"missing seed for {_problem_key(record)} sample {sample_index}")

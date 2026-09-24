@@ -1,0 +1,828 @@
+\documentclass[UTF8,11pt,a4paper]{ctexart}
+
+\usepackage[a4paper,margin=2.35cm]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{booktabs,longtable,array,tabularx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  urlcolor=blue!55!black,
+  citecolor=blue!55!black
+}
+\setlist{nosep,leftmargin=2em}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0.25em}
+\newcommand{\code}[1]{%
+  \ifmmode\text{\texttt{\detokenize{#1}}}%
+  \else\texttt{\detokenize{#1}}\fi}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\argtop}{\operatorname{Top}}
+
+\lstdefinestyle{pseudocode}{
+  basicstyle=\ttfamily\small,
+  columns=fullflexible,
+  keepspaces=true,
+  frame=single,
+  rulecolor=\color{black!25},
+  backgroundcolor=\color{black!2},
+  breaklines=true,
+  showstringspaces=false
+}
+
+\title{当前实现中的 Graph Search 与 Rank Fusion Score\\
+\large 从 standard seeds、PPR 扩展到最终 top-$k$ 的可审计说明}
+\author{LeanSearch-v2 实现说明}
+\date{2026 年 7 月 28 日}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文自包含地解释当前 LEAN-IMO Basic 评测所调用的图增强检索流程。重点不是提出一种抽象的图检索方法，而是逐步还原仓库中已经运行的实际实现：标准 cuVS 候选如何经过第一次 Qwen rerank 成为 personalized PageRank（PPR）种子，PPR 如何处理悬挂节点并迭代收敛，standard 与 graph 候选如何合并、归一化、施加度数惩罚并按 \code{combined_score} 裁剪，裁剪后的候选如何再次经过 Qwen rerank，最后如何用 PPR population z-score 形成
+\[
+  \code{fusion_score}=\code{graph_rerank_score}+0.005\,z_{\mathrm{PPR}}.
+\]
+本文还区分 \code{graph_score}、\code{combined_score}、\code{graph_rerank_score} 与 \code{fusion_score} 的含义，给出边界情况、稳定排序规则、伪代码、数值示例及源码索引。本文只描述检索子系统；不会把模型证明搜索、Lean 编译循环或 pass@$k$ 统计误称为 graph search 的内部步骤。
+\end{abstract}
+
+\tableofcontents
+
+\section{范围、版本与证据层级}
+
+\subsection{本文描述的具体运行实例}
+
+本文对应当前运行的 Basic10、pass@32 实验目录：
+\begin{quote}\small
+\path{artifacts/lean_imo_basic10_qwen_tool_eval_pass32_fusionz005_bt32768_none_compact_timeout9112p5_mc7_modelretrydeadline_20260727/}
+\end{quote}
+其中 \path{frozen_test_config.json} 的 SHA-256 为
+\begin{quote}\small
+\code{52171f6cc36749452391c7c48af11f40d1c25f770c0d7a66df2d2a07ee8df4dc}。
+\end{quote}
+冻结快照证明：当前 graph artifact 是 \path{artifacts/graph_standard_real/jixia_merged_graph_dep_only}；标准候选预算为 50；PPR 扩展预算为 200；图 union 裁剪预算为 100；最终 rank fusion 模式为 \code{qwen_ppr_zscore}；评测 query tool 最终向上层保留 50 条结果。
+
+检索服务由
+\begin{quote}\small
+\path{scripts/start_lean_imo_basic10_modelretrydeadline_services.sh}
+\end{quote}
+通过环境变量 \code{CONFIG_PATH} 显式加载
+\begin{quote}\small
+\path{configs/lean_imo_basic_retrieval_runtime.yaml}。
+\end{quote}
+该运行配置的 SHA-256 为
+\begin{quote}\small
+\code{cf9cc05b6a8936c74acce6778c24ae45802022a65139572045265c0d92b30a56}。
+\end{quote}
+
+\subsection{如何解释“当前参数”}
+
+参数有两类来源：
+\begin{enumerate}
+  \item \textbf{显式运行参数：}直接写在检索 runtime YAML、评测 YAML 或冻结健康快照中，例如 \code{initial_top_n=50}、\code{graph_expand_m=200}、\code{final_top_k=100}、\code{rank_fusion=qwen_ppr_zscore}。
+  \item \textbf{实现默认参数：}runtime YAML 未覆盖时，由 \code{GraphConfig} dataclass 补全，例如 $\alpha=1$、$\beta=1$、$\gamma=0.05$、\code{preserve_standard_top_k=0}。本文会明确指出这种来源，避免把“未显式写入冻结 JSON”误说成“冻结 JSON 直接记录”。
+\end{enumerate}
+
+\subsection{权威证据的优先级}
+
+本文按以下优先级判定行为：
+\begin{enumerate}
+  \item 当前服务调用的源码；
+  \item 当前启动脚本、runtime YAML 与冻结快照；
+  \item 图 artifact 的 \path{edge_stats.json}；
+  \item 已有说明 \path{docs/current_search_pipeline_zh.md}，用于交叉核对，而不替代源码。
+\end{enumerate}
+
+\section{总体流程}
+
+Graph 路径并不是“用 PPR 替换向量检索”，也不是“把第一次 Qwen 分数与 PPR 分数直接相加后就返回”。实际流程有两个 Qwen rerank 阶段和两个不同的融合/筛选层：
+
+\begin{center}
+\begin{tikzpicture}[
+  node distance=7mm and 8mm,
+  box/.style={draw,rounded corners,align=center,minimum height=8mm,text width=3.0cm,fill=blue!4},
+  score/.style={draw,rounded corners,align=center,minimum height=8mm,text width=3.2cm,fill=orange!7},
+  cut/.style={draw,rounded corners,align=center,minimum height=8mm,text width=3.2cm,fill=green!7},
+  arr/.style={-{Stealth[length=2mm]},thick}
+]
+  \node[box] (query) {查询 $x$};
+  \node[box,right=of query] (embed) {Qwen3-Embedding\\L2 normalize};
+  \node[box,right=of embed] (cuvs) {cuVS CAGRA\\top 50};
+  \node[score,below=of cuvs] (r1) {第一次 Qwen rerank\\标准分数 $q_i^{(1)}$};
+  \node[box,left=of r1] (seed) {top-50 standard seeds\\归一化为 $s$};
+  \node[box,left=of seed] (ppr) {dep-only 图上 PPR\\得到 $p_i$};
+  \node[score,below=of ppr] (union) {standard $\cup$ PPR top-200\\query 内 min--max};
+  \node[score,right=of union] (combined) {$c_i=\hat q_i+\hat p_i$\\$-0.05\log(1+d_i)$};
+  \node[cut,right=of combined] (cut100) {按 $c_i$ 裁剪\\最多 100 条};
+  \node[score,below=of cut100] (r2) {第二次 Qwen rerank\\$q_i^{(2)}$};
+  \node[score,left=of r2] (fusion) {$z_i=\mathrm{zscore}(p_i)$\\$f_i=q_i^{(2)}+0.005z_i$};
+  \node[cut,left=of fusion] (topk) {按 $f_i$ 稳定排序\\服务 top 100\\query tool top 50};
+
+  \draw[arr] (query)--(embed);
+  \draw[arr] (embed)--(cuvs);
+  \draw[arr] (cuvs)--(r1);
+  \draw[arr] (r1)--(seed);
+  \draw[arr] (seed)--(ppr);
+  \draw[arr] (ppr)--(union);
+  \draw[arr] (r1.south) |- (union.east);
+  \draw[arr] (union)--(combined);
+  \draw[arr] (combined)--(cut100);
+  \draw[arr] (cut100)--(r2);
+  \draw[arr] (r2)--(fusion);
+  \draw[arr] (ppr.south) |- (fusion.north);
+  \draw[arr] (fusion)--(topk);
+\end{tikzpicture}
+\end{center}
+
+关键结论是：
+\begin{itemize}
+  \item \code{combined_score} 是候选生成层的裁剪分数；
+  \item \code{fusion_score} 是第二次 rerank 后的最终排序分数；
+  \item 两者使用的 Qwen 分数不是同一个数组：前者使用第一次 rerank 的 $q_i^{(1)}$（graph-only 候选记为 0），后者使用第二次 rerank 的 $q_i^{(2)}$。
+\end{itemize}
+
+\section{符号表}
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{2.5cm}p{10.7cm}}
+\toprule
+符号 & 含义 \\
+\midrule
+\endhead
+$x$ & 当前自然语言/形式化检索 query。\\
+$V,E$ & 声明图的节点集和有向边集。节点对应 Mathlib 声明。\\
+$P$ & 按出边权重进行行归一化后的转移矩阵；本文使用行向量约定。\\
+$S$ & PPR seed 节点集合，当前最多 50 个。\\
+$q_i^{(1)}$ & 候选 $i$ 在第一次 Qwen rerank 中的 yes/no 概率分数，即 standard score。\\
+$w_i$ & 归一化前的 seed 权重。正常路径中 $w_i=q_i^{(1)}$。\\
+$s_i$ & seed 概率向量，满足 $s_i\ge 0$ 且 $\sum_i s_i=1$。\\
+$r$ & PPR restart probability，当前 $r=0.15$。\\
+$p_i$ & PPR 收敛后节点 $i$ 的原始概率；对应 \code{graph_score}。\\
+$d_i$ & 节点总度数，代码中为 \code{in_degree + out_degree}。\\
+$\hat q_i$ & union 内第一次 Qwen standard score 的 min--max 归一化值。\\
+$\hat p_i$ & union 内 PPR score 的 min--max 归一化值。\\
+$c_i$ & 候选裁剪分数；对应 \code{combined_score}。\\
+$C$ & 按 $c_i$ 裁剪后进入第二次 rerank 的集合，当前 $|C|\le100$。\\
+$q_i^{(2)}$ & 候选 $i\in C$ 在第二次 Qwen rerank 中的分数；对应 \code{graph_rerank_score}。\\
+$\mu_C,\sigma_C$ & 集合 $C$ 上原始 $p_i$ 的总体均值与总体标准差。\\
+$z_i$ & 候选 $i$ 的 query 内 PPR population z-score。\\
+$\lambda$ & PPR z-score 融合权重，当前 $\lambda=0.005$。\\
+$f_i$ & 最终 rank fusion 分数；对应 \code{fusion_score}。\\
+\bottomrule
+\end{longtable}
+
+\section{标准候选与第一次 Qwen rerank}
+
+\subsection{Embedding 与 cuVS 候选}
+
+查询先被包装为 embedding instruction，使用 Qwen3-Embedding-8B 编码，再做 L2 归一化。cuVS CAGRA 返回 \code{retrieve_k=50} 个候选及其 embedding distance。该 distance 只表示向量检索距离；它不直接出现在最终 fusion 公式中。
+
+在当前 graph 请求中：
+\[
+  R_{\mathrm{cuvs}}=\argtop_{50}\bigl(\text{CAGRA}(\operatorname{L2Norm}(\operatorname{Embed}(x)))\bigr).
+\]
+
+若 cuVS 实际返回少于 50 个有效索引（例如出现 $-1$），后续候选与 seed 数也会相应减少；代码不会虚构候选补足 50。
+
+\subsection{Qwen yes/no score 的精确定义}
+
+对每个 $(x,\mathrm{doc}_i)$，Qwen3-Reranker-8B 在 assistant 位置产生完整词表 logits。实现直接读取 token \code{yes} 与 \code{no} 两列：
+\[
+  q_i^{(1)}
+  =\frac{\exp(\ell_{\mathrm{yes},i})}
+         {\exp(\ell_{\mathrm{yes},i})+\exp(\ell_{\mathrm{no},i})}.
+\]
+这等价于在二元 logits 上做 log-softmax 再取 yes 概率。它不是生成式答案的字符串解析，也不是 embedding similarity。
+
+候选按 $q_i^{(1)}$ 降序排列。Python 的排序是稳定的，因此若第一次 Qwen 分数完全相同，保持进入排序前的 cuVS 候选相对顺序。不过，后续 combined 排序还有自己的显式 tie-breaker，不能把该稳定性外推到整个流程。
+
+当前 \code{reranker_required=true}。因此 Qwen reranker 不可用、OOM 或模型异常时，服务抛错而不是静默使用 fallback 分数生成一条看似有效的评测记录。源码中仍存在 fallback 参数，是为非 required 模式保留；它不是当前正常评测机制。
+
+\section{从 standard score 构造 PPR seeds}
+
+设第一次 rerank 后的前 $L$ 个 standard 候选为 $S$，当前
+\[
+  L=\min(50,|R_{\mathrm{cuvs}}|).
+\]
+
+代码先判断 $S$ 中是否存在正的 standard score。其精确逻辑是
+\[
+  w_i=
+  \begin{cases}
+    q_i^{(1)}, & \text{若 $S$ 中至少一个分数为正，且 }q_i^{(1)}>0,\\
+    1/\operatorname{rank}_S(i), & \text{否则。}
+  \end{cases}
+\]
+然后 \code{ppr.py::_seed_vector} 丢弃无效索引或非正权重，并归一化：
+\[
+  s_i=\frac{w_i}{\sum_{j\in S}w_j},\qquad i\in S;
+  \qquad s_i=0,\qquad i\notin S.
+\]
+
+通常 finite logits 产生的二元 softmax 严格位于 $(0,1)$，故实际正常路径为
+\[
+  s_i=\frac{q_i^{(1)}}{\sum_{j\in S}q_j^{(1)}}.
+\]
+
+需要注意一个细节：代码不是简单地“只有全部分数非正才整体回退”。如果出现混合的异常输入，即某些候选正、某些候选非正，正分数候选使用 $q_i^{(1)}$，非正候选各自使用 reciprocal rank。正常 Qwen 概率不会触发这一混合边界，但文档按源码完整记录。
+
+若归一化前没有任何有效正权重，PPR 明确抛出异常 \code{personalized PageRank requires at least one positive seed}。当前 reciprocal-rank 回退使得非空 standard 候选通常不会到达该异常。
+
+\section{当前图的语义}
+
+当前 artifact 的 \path{edge_stats.json} 记录：
+\begin{itemize}
+  \item 节点数：310,579；
+  \item 有向边数：4,528,330；
+  \item \code{typeReferences} 贡献 4,202,635 条边；
+  \item \code{valueReferences} 贡献 325,695 条边；
+  \item \code{dep=1.0}；\code{rev_dep=0}、\code{same_module=0}、\code{semantic_knn=0}、\code{co_premise=0}；
+  \item 没有文本推断边，\code{infer_text_references=false}。
+\end{itemize}
+
+一条边的方向是
+\[
+  \text{声明 source}\longrightarrow\text{source 引用的声明 target}.
+\]
+因此 PPR 从被语义检索命中的声明出发，沿“它依赖什么”传播。它不是反向查找“哪些定理使用了该声明”，也不是 semantic-kNN 图扩展。这个方向性会直接影响 graph score 的解释：高 $p_i$ 表示节点在当前 seed 加权的依赖传播中获得较多概率质量。
+
+\section{Personalized PageRank 的精确迭代}
+
+\subsection{转移矩阵}
+
+对节点 $u$ 的正权重出边 $(u,v)$，设原始边权为 $a_{uv}>0$，则
+\[
+  P_{uv}=\frac{a_{uv}}{\sum_{v'}a_{uv'}}.
+\]
+因此非悬挂节点的每一行和为 1。当前 dep-only 图边权均由启用的 dependency channel 形成；若同一 source 的出边很多，其当前概率质量会按归一化后的出边权重分配。
+
+没有任何正权重出边的节点称为 dangling node。记其集合为 $D$。
+
+\subsection{迭代公式}
+
+实现使用行向量，初始化
+\[
+  p^{(0)}=s.
+\]
+第 $t$ 轮 dangling mass 为
+\[
+  m_D^{(t)}=\sum_{u\in D}p_u^{(t)}.
+\]
+更新为
+\begin{equation}
+  \widetilde p^{(t+1)}
+  =r s+(1-r)p^{(t)}P+(1-r)m_D^{(t)}s,
+  \label{eq:ppr}
+\end{equation}
+其中当前 $r=0.15$，故传播系数为 $1-r=0.85$。
+
+式~\eqref{eq:ppr} 的三项分别是：
+\begin{enumerate}
+  \item 以概率 $r$ 重新跳回 query-personalized seed 分布；
+  \item 以概率 $1-r$ 沿图的出边传播；
+  \item 把落在 dangling nodes 上、无法沿边传播的质量也按 seed 分布重新注入。
+\end{enumerate}
+
+每轮实现还执行显式归一化：
+\[
+  p^{(t+1)}=\frac{\widetilde p^{(t+1)}}
+                   {\sum_v\widetilde p_v^{(t+1)}}
+\]
+（只要分母为正）。理论上精确运算下总质量应保持 1；该步骤同时抑制浮点误差积累。
+
+\subsection{停止条件}
+
+每轮归一化后计算 L1 差：
+\[
+  \Delta_t=\left\|p^{(t+1)}-p^{(t)}\right\|_1
+          =\sum_i\left|p_i^{(t+1)}-p_i^{(t)}\right|.
+\]
+满足
+\[
+  \Delta_t\le10^{-6}
+\]
+时立即返回；否则最多进行 50 轮。达到 50 轮后返回最后一轮向量，不再额外报告“未收敛”为请求失败。
+
+当前 artifact 提供 sparse transition matrix 与 dangling mask，运行时优先走 \code{personalized_pagerank_sparse}。邻接表版本实现同一数学递推，是 artifact 不含 sparse 数据时的备用路径。
+
+\section{候选 union 与 graph score}
+
+PPR 返回全图 310,579 个节点的概率向量。实现只选取所有严格正分数节点中的前 200 个：
+\[
+  G_{200}=\argtop_{200}\{(i,p_i):p_i>0\}.
+\]
+排序键为 $(-p_i,i)$，所以 PPR 分数相同则节点索引较小者优先。
+
+随后构造去重 union：
+\[
+  U=R_{\mathrm{standard},50}\cup G_{200}.
+\]
+当前候选数满足 $|U|\le250$；因为 PPR top-200 可以包含 standard seeds，实际大小常小于 250。代码的 PPR top-$M$ 调用没有排除 seeds，去重由候选 map 完成。
+
+每个候选 $i\in U$ 的 \code{graph_score} 就是原始 PPR 概率：
+\[
+  \code{graph_score}_i=p_i.
+\]
+对于 graph-only 候选，第一次 Qwen standard score 设为 0：
+\[
+  q_i^{(1)}=0,\qquad i\in G_{200}\setminus R_{\mathrm{standard},50}.
+\]
+
+\code{seed_source} 的通用实现值包括：
+\begin{itemize}
+  \item \code{standard}：来自标准候选；
+  \item \code{graph_only}：只由 PPR top-$M$ 引入；
+  \item \code{standard_graph_neighbor}：standard 候选同时出现在 PPR top-$M$，但不属于 seed 集。
+\end{itemize}
+当前 \code{retrieve_k=initial_top_n=50}，所以所有 standard 候选都进入 seed 集；在完整 50 候选的正常请求中，\code{standard_graph_neighbor} 基本不会出现，但该状态仍是通用实现的一部分。
+
+graph-only 候选在内部临时携带“standard 候选最大 embedding distance”作为 fallback distance，以满足统一数据结构；评测 adapter 会把 graph-only 的 distance 输出为 \code{None}，并标记 \code{not_available_for_graph_only}，因此该内部占位距离不应被解释为真实向量距离。
+
+\section{Min--max normalization、度数惩罚与 combined score}
+
+\subsection{两列分别在 union 内归一化}
+
+对 $U$ 中的第一次 Qwen standard score 与 PPR score 分别计算 min--max：
+\[
+  q_{\min}=\min_{j\in U}q_j^{(1)},\quad
+  q_{\max}=\max_{j\in U}q_j^{(1)},
+\]
+\[
+  p_{\min}=\min_{j\in U}p_j,\quad
+  p_{\max}=\max_{j\in U}p_j.
+\]
+若极差非零，则
+\[
+  \hat q_i=\frac{q_i^{(1)}-q_{\min}}{q_{\max}-q_{\min}},
+  \qquad
+  \hat p_i=\frac{p_i-p_{\min}}{p_{\max}-p_{\min}}.
+\]
+
+代码用 \code{math.isclose(lo, hi)} 判断常数列/近常数列。若判为相等，不做除法，而逐元素映射为
+\[
+  \operatorname{constnorm}(v)=
+  \begin{cases}
+  1,&v>0,\\
+  0,&v\le0.
+  \end{cases}
+\]
+这意味着常数正值列统一为 1，常数零值列统一为 0。它不是通常把常数列全部设为 0 的约定。
+
+\subsection{度数惩罚}
+
+候选节点的度数定义为
+\[
+  d_i=d_i^{\mathrm{in}}+d_i^{\mathrm{out}}.
+\]
+惩罚项为
+\[
+  \gamma\log(1+d_i).
+\]
+使用 \code{log1p} 保证 $d_i=0$ 时惩罚恰为 0，并让 hub 惩罚随度数次线性增长，而不是线性压制。
+
+\subsection{裁剪公式}
+
+最终候选裁剪分数为
+\begin{equation}
+  c_i
+  =\alpha\hat q_i+\beta\hat p_i-\gamma\log(1+d_i).
+  \label{eq:combined}
+\end{equation}
+当前 runtime YAML 未覆盖 $\alpha,\beta,\gamma$，所以由 \code{GraphConfig} 默认值得到
+\[
+  \alpha=1,\qquad\beta=1,\qquad\gamma=0.05.
+\]
+即
+\[
+  \boxed{\code{combined_score}_i
+  =\hat q_i+\hat p_i-0.05\log(1+d_i).}
+\]
+
+按如下元组升序排序：
+\[
+  \bigl(-c_i, \mathbf 1[\code{seed_source}_i=\code{graph_only}],\ i\bigr).
+\]
+因此规则依次为：
+\begin{enumerate}
+  \item $c_i$ 较高者优先；
+  \item $c_i$ 完全相同，则非 graph-only 候选优先；
+  \item source 类型也相同，则节点索引较小者优先。
+\end{enumerate}
+
+当前 \code{preserve_standard_top_k=0} 与 \code{graph_only_slots_after_preserved=0} 均由 \code{GraphConfig} 默认值补全。因此没有强制保留 standard 前缀，也没有强制预留 graph-only 槽位；完全按上述 combined 排序裁剪：
+\[
+  C=\argtop_{100}^{c}(U).
+\]
+若 $|U|<100$，则全部保留。
+
+这里必须强调：\code{combined_score} 只决定谁有资格参加第二次 Qwen rerank。它不会直接决定最终 top-50 顺序，也不会直接加到 \code{fusion_score} 中。
+
+\section{第二次 Qwen rerank}
+
+对 $C$ 中最多 100 个候选重新构造相同格式的 $(x,\mathrm{doc}_i)$ pair，再运行同一个 Qwen3-Reranker-8B。得到
+\[
+  q_i^{(2)}
+  =\frac{\exp(\ell^{(2)}_{\mathrm{yes},i})}
+         {\exp(\ell^{(2)}_{\mathrm{yes},i})+\exp(\ell^{(2)}_{\mathrm{no},i})},
+  \qquad i\in C.
+\]
+
+HTTP metadata 中该值写为 \code{graph_rerank_score}。虽然对既属于 standard 又进入 $C$ 的同一文档，第一、第二阶段使用同一模型与 prompt 格式，仍应把 $q_i^{(1)}$ 与 $q_i^{(2)}$ 视为两个阶段的字段：
+\begin{itemize}
+  \item 第一阶段只覆盖 standard 50 候选，用于 seed 与 combined 裁剪；
+  \item 第二阶段覆盖裁剪后的 union（包含 graph-only），用于最终 rank fusion；
+  \item 实现会重新批量调用 reranker，而不是从第一阶段缓存 standard 候选分数后与 graph-only 分数拼接。
+\end{itemize}
+
+进入第二次 rerank 的数组顺序就是 combined 排序后的顺序。实现为每一行记录 $\code{_position}=0,1,\ldots$，该位置稍后作为最终 fusion 同分时的稳定 tie-breaker。
+
+\section{PPR population z-score 与最终 rank fusion}
+
+\subsection{z-score 的统计总体}
+
+z-score 不是在全图上计算，也不是在裁剪前最多 250 个 union 上计算，而是在\textbf{裁剪后、第二次 rerank 的集合 $C$}上计算。令 $n=|C|$，则
+\[
+  \mu_C=\frac1n\sum_{j\in C}p_j,
+\]
+\[
+  \sigma_C=\sqrt{\frac1n\sum_{j\in C}(p_j-\mu_C)^2}.
+\]
+NumPy \code{std} 的默认 \code{ddof=0}，所以这是 population standard deviation，而不是样本标准差。
+
+每个候选的 z-score 为
+\begin{equation}
+  z_i=
+  \begin{cases}
+    0,&\sigma_C\le0,\\[2mm]
+    \dfrac{p_i-\mu_C}{\sigma_C},&\sigma_C>0.
+  \end{cases}
+  \label{eq:zscore}
+\end{equation}
+实现把缺失或 falsy 的 \code{graph_score} 当作 0.0 后再计算。不过当前正常 graph union 中，standard seeds 与 PPR top-200 通常都有可用的 PPR 分数。
+
+\subsection{fusion 公式}
+
+当前 \code{rank_fusion=qwen_ppr_zscore} 且 \code{ppr_zscore_weight=0.005}，所以
+\begin{equation}
+  \boxed{
+  f_i=q_i^{(2)}+0.005z_i
+  }
+  \label{eq:fusion}
+\end{equation}
+并写入
+\[
+  \code{fusion_score}_i=f_i.
+\]
+
+权重 0.005 的量纲是“每一个 PPR 标准差对应 0.005 个 Qwen 概率分数单位”。例如 $z_i=2$ 会给 $q_i^{(2)}$ 增加 0.01；$z_i=-1.5$ 会减去 0.0075。由于 z-score 无理论硬界，\code{fusion_score} 也不保证落在 $[0,1]$，即使 $q_i^{(2)}\in(0,1)$。
+
+最终排序键为
+\[
+  (-f_i,\ \code{_position}_i).
+\]
+即 $f_i$ 降序，同分时保留 fusion 前的 combined 排序位置。这是显式稳定性保证：rank fusion 不会在完全相同的 $f_i$ 下随机打乱候选。
+
+检索 pipeline 最多返回 graph final top 100；评测 \code{LeanSearchQueryTool} 随后只取前 \code{query_top_k=50}：
+\[
+  \operatorname{Output}(x)=\argtop_{50}^{f}(C).
+\]
+
+\subsection{若未启用 rank fusion}
+
+通用实现还支持 \code{rank_fusion=none}。此时只按
+\[
+  (-q_i^{(2)},\ \code{_position}_i)
+\]
+排序。但这不是本文对应的当前实验配置；当前明确启用 \code{qwen_ppr_zscore}。
+
+\section{四种分数不可混用}
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{4.1cm}p{6.0cm}}
+\toprule
+字段 & 定义 & 实际用途 \\
+\midrule
+\endhead
+\code{graph_score} & 原始 PPR 概率 $p_i$ & 表示 query-personalized 图传播相关性；参与 union min--max 和最终 z-score。不是 Qwen 分数。\\
+\code{combined_score} & $c_i=\hat q_i+\hat p_i-0.05\log(1+d_i)$ & 从去重 union（最多 250）裁剪到最多 100。它只做 candidate pruning，不是最终排序分数。\\
+\code{graph_rerank_score} & 第二次 Qwen yes/no 概率 $q_i^{(2)}$ & 对裁剪后 union 做语义相关性重估；是 fusion 的主项。\\
+\code{fusion_score} & $f_i=q_i^{(2)}+0.005z_i$ & 对最多 100 个候选最终排序，之后 query tool 取前 50。\\
+\bottomrule
+\end{longtable}
+
+此外，第一次 Qwen 分数 $q_i^{(1)}$ 在 \code{CandidateScore} 内叫 \code{standard_score}。它用于 seeds 与 \code{combined_score}，但不是最终 metadata 中的 \code{graph_rerank_score}。
+
+一个常见误读是把最终公式写成
+\[
+  \hat q_i+\hat p_i-0.05\log(1+d_i)+0.005z_i.
+\]
+这\textbf{不是}当前实现。正确的两阶段关系是
+\[
+  \underbrace{c_i}_{\text{只裁剪}}
+  \quad\Longrightarrow\quad
+  \text{第二次 Qwen rerank}
+  \quad\Longrightarrow\quad
+  \underbrace{q_i^{(2)}+0.005z_i}_{\text{最终排序}}.
+\]
+
+\section{完整伪代码}
+
+\begin{lstlisting}[style=pseudocode]
+Input:
+  query x
+  dependency graph artifact (P, dangling, in_degree, out_degree)
+  retrieve_k = 50
+  initial_top_n = 50
+  graph_expand_m = 200
+  graph_final_top_k = 100
+  query_top_k = 50
+  restart r = 0.15, max_iter = 50, tol = 1e-6
+  alpha = 1, beta = 1, gamma = 0.05
+  rank_fusion = qwen_ppr_zscore, lambda = 0.005
+
+1. emb <- L2Normalize(QwenEmbedding(x))
+2. standard_raw <- CAGRA.topk(emb, 50)
+3. q1 <- QwenReranker(x, docs(standard_raw))
+4. standard <- stable_sort_desc(standard_raw, key=q1)
+
+5. seed_raw <- empty map
+6. top <- first min(50, len(standard)) rows
+7. use_scores <- any(row.q1 > 0 for row in top)
+8. for rank, row in enumerate(top, start=1):
+       seed_raw[row.index] <- row.q1 if use_scores and row.q1 > 0
+                              else 1 / rank
+9. s <- normalize_positive_mass(seed_raw)
+
+10. p <- s
+11. repeat at most 50 times:
+       propagated <- p @ P
+       dangling_mass <- sum(p[u] for u in dangling_nodes)
+       p_next <- 0.15*s + 0.85*propagated
+                 + 0.85*dangling_mass*s
+       p_next <- p_next / sum(p_next)
+       if L1(p_next - p) <= 1e-6:
+           p <- p_next; break
+       p <- p_next
+
+12. graph_top <- sort all nodes with p[i] > 0 by (-p[i], i), take 200
+13. U <- deduplicated union(standard, graph_top)
+    For graph-only rows, q1 = 0
+
+14. qhat <- minmax_with_constant_rule({row.q1 : row in U})
+15. phat <- minmax_with_constant_rule({p[row.index] : row in U})
+16. for row in U:
+       degree <- in_degree[row.index] + out_degree[row.index]
+       row.combined_score <- qhat[row] + phat[row]
+                             - 0.05*log(1 + degree)
+17. U <- sort U by (-combined_score,
+                    seed_source == "graph_only",
+                    node_index)
+18. C <- first 100 rows of U
+
+19. q2 <- QwenReranker(x, docs(C))
+20. position <- current position of each row in C
+21. mu <- mean({p[row.index] : row in C})
+22. sigma <- population_std({p[row.index] : row in C})
+23. for row in C:
+       z <- 0 if sigma <= 0 else (p[row.index] - mu) / sigma
+       row.graph_rerank_score <- q2[row]
+       row.fusion_score <- q2[row] + 0.005*z
+24. C <- sort C by (-fusion_score, position)
+25. return first 50 rows of C to the evaluation query-tool adapter
+\end{lstlisting}
+
+\section{数值示例}
+
+下面用一个缩小的四候选 union 展示两个阶段为何不能混为一个分数。假设 union 中有 $A,B,C,D$，其中 $A,B$ 是 standard 候选，$C,D$ 是 graph-only。第一次 Qwen 分数、PPR 分数和总度数为：
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+候选 & $q_i^{(1)}$ & $p_i$ & $d_i$ & 来源\\
+\midrule
+$A$ & 0.90 & 0.040 & 9  & standard\\
+$B$ & 0.60 & 0.010 & 0  & standard\\
+$C$ & 0    & 0.050 & 3  & graph-only\\
+$D$ & 0    & 0.020 & 99 & graph-only\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+在该 union 内，$q_{\min}=0,q_{\max}=0.9$，$p_{\min}=0.01,p_{\max}=0.05$，所以：
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+候选 & $\hat q_i$ & $\hat p_i$ & $0.05\log(1+d_i)$ & $c_i$\\
+\midrule
+$A$ & 1.0000 & 0.7500 & 0.1151 & 1.6349\\
+$B$ & 0.6667 & 0.0000 & 0.0000 & 0.6667\\
+$C$ & 0.0000 & 1.0000 & 0.0693 & 0.9307\\
+$D$ & 0.0000 & 0.2500 & 0.2303 & 0.0197\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+因此 combined 排名为
+\[
+  A\succ C\succ B\succ D.
+\]
+若示例把 final budget 缩为 3，则 $D$ 被裁掉，$C=\{A,C,B\}$。注意：graph-only 候选 $C$ 尽管第一次 Qwen 分数为 0，仍凭较高 PPR 与较低 degree penalty 进入第二阶段；高 degree 的 $D$ 则受到明显惩罚。
+
+在保留集合上，PPR 值是 $[0.04,0.05,0.01]$：
+\[
+  \mu_C=0.033333,\qquad
+  \sigma_C\approx0.016997,
+\]
+\[
+  z_A\approx0.3922,\qquad
+  z_C\approx0.9806,\qquad
+  z_B\approx-1.3728.
+\]
+
+假设第二次 Qwen rerank 给出
+\[
+  q_A^{(2)}=0.8000,\qquad
+  q_C^{(2)}=0.7972,\qquad
+  q_B^{(2)}=0.7950.
+\]
+则
+\begin{align*}
+  f_A&=0.8000+0.005(0.3922)\approx0.80196,\\
+  f_C&=0.7972+0.005(0.9806)\approx0.80210,\\
+  f_B&=0.7950+0.005(-1.3728)\approx0.78814.
+\end{align*}
+
+只看第二次 Qwen 分数时 $A\succ C$；融合后 $C\succ A$。这说明 $0.005z_i$ 虽然权重小，仍能在 Qwen 分数非常接近时改变局部次序。与此同时，$D$ 无论第二次 Qwen 会打多少分都已无法返回，因为它在 combined 裁剪阶段被淘汰。
+
+\section{边界情况与实现细节}
+
+\subsection{空候选}
+
+若 cuVS 没有返回有效候选，search 直接返回空结果，PPR 不运行。若调用 \code{augment_candidates} 时 standard candidates 为空，也直接返回空列表。
+
+\subsection{seed 权重异常}
+
+正常 Qwen 概率严格为正，因此按 $q_i^{(1)}$ 归一化。若外部构造了非正或混合分数，代码按第 5 节的逐候选规则回退 reciprocal rank。若最终没有正 seed 质量，则 PPR 抛错。
+
+\subsection{PPR 分数为零}
+
+PPR top-$M$ 只纳入 $p_i>0$ 的节点。因此如果正分数节点少于 200，graph expansion 少于 200。standard 候选仍全部进入 union，即使某个 standard 节点的 $p_i=0$。
+
+\subsection{min--max 常数列}
+
+近常数正值列映射为全 1，近常数零/非正列映射为 0。这里使用 \code{math.isclose}，所以“近似相等”也走常数分支。
+
+\subsection{combined score 可以为负}
+
+当 $\hat q_i$ 与 $\hat p_i$ 较小而 degree 很大时，$c_i$ 可以小于 0。这不造成异常；排序仍按真实负数处理。源码排序表达式中的 \code{c.combined_score or 0.0} 仅把 \code{None} 或精确 0 替换为 0，并不会把负数抹为 0，因为非零负浮点数在 Python 中为 truthy。
+
+\subsection{population z-score 方差为零}
+
+若 $C$ 为空，z-score 列表为空；若所有 $p_i$ 相同，$\sigma_C=0$，则所有 $z_i=0$，最终退化为
+\[
+  f_i=q_i^{(2)}.
+\]
+同分仍用 \code{_position} 保序。
+
+\subsection{z-score 的总体依赖性}
+
+同一个候选的 $p_i$ 固定时，其 $z_i$ 仍取决于同一 query 的其余 99 个（或更少）候选。候选池或 combined 裁剪稍有变化，就可能改变 $\mu_C,\sigma_C$，进而改变所有 fusion scores。这是 query-local fusion，而不是可以为每个文档离线预先存储的全局分数。
+
+\subsection{两次 rerank 的故障行为}
+
+当前 \code{reranker_required=true}，任一 rerank 阶段失败都会把检索请求视为失败，不会静默使用：
+\begin{itemize}
+  \item 第一次 rerank 的 retriever-rank fallback；或
+  \item 第二次 rerank 的 \code{combined_score or standard_score} fallback。
+\end{itemize}
+因此本文公式描述的是当前成功检索请求的真实机制。
+
+\subsection{确定性与稳定排序}
+
+在模型 logits、cuVS 返回和 graph artifact 固定的前提下，候选排序具有以下显式规则：
+\begin{enumerate}
+  \item PPR top-$M$：$(-p_i,i)$；
+  \item combined：$(-c_i,\mathbf1[\mathrm{graph\_only}],i)$；
+  \item fusion：$(-f_i,\code{_position}_i)$。
+\end{enumerate}
+因此没有随机 tie-break。这里的“稳定”不声称 GPU 浮点计算跨硬件绝对逐 bit 一致，只说明源码层面的相等分数排序规则。
+
+\section{为什么 trajectory 不能逐项复算 fusion score}
+
+检索服务原始 \code{SearchResult} metadata 在 graph 模式下可以包含：
+\begin{itemize}
+  \item \code{graph_score}；
+  \item \code{combined_score}；
+  \item \code{graph_rerank_score}；
+  \item \code{ppr_score_zscore_within_query}；
+  \item \code{fusion_score}；
+  \item \code{seed_source} 与 \code{graph_evidence}。
+\end{itemize}
+
+但评测 adapter 的 \code{_result_payload} 只继续保存声明字段以及 \code{distance}、\code{seed_source}、\code{graph_score}、\code{graph_evidence}。它没有透传：
+\begin{itemize}
+  \item \code{combined_score}；
+  \item \code{graph_rerank_score}；
+  \item \code{ppr_score_zscore_within_query}；
+  \item \code{fusion_score}。
+\end{itemize}
+
+而且 adapter 在服务返回最多 100 条后，只保留最终前 50。由此产生三个不可逆信息缺口：
+\begin{enumerate}
+  \item \textbf{无法重建 combined 裁剪：}缺少裁剪前 union 的全部 standard scores、PPR scores、degree 和被淘汰候选。
+  \item \textbf{无法重建第二次 Qwen 主项：}trajectory 不保存 $q_i^{(2)}$。
+  \item \textbf{无法重建 z-score 总体：}trajectory 只有最终 50，而 $\mu_C,\sigma_C$ 是在最多 100 个裁剪候选上计算的。
+\end{enumerate}
+
+所以，从某条 trajectory 看到一个候选的 \code{graph_score}，不能据此逐项复算其 \code{fusion_score}。当前可证明的是：冻结配置和源码确定了公式及其启用状态；它们不等于保存了每次查询的全部中间数值。
+
+此外，模型可见的 tool message 只含 name、module、kind、signature、type、informal fields；score、source label、graph evidence 和 latency 都对模型隐藏。因此 graph-vs-standard 消融直接改变的是“返回哪些声明及顺序”，不是给 graph 组额外显示 PPR 数值。
+
+\section{当前参数总表}
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{4.6cm}>{\raggedright\arraybackslash}p{2.5cm}p{6.0cm}}
+\toprule
+参数 & 当前值 & 来源/解释\\
+\midrule
+\endhead
+图 artifact & \code{jixia_merged_graph_dep_only} & 冻结健康快照与 runtime YAML。\\
+图节点/边 & 310,579 / 4,528,330 & artifact 的 \path{edge_stats.json}。\\
+edge profile & \code{dep_only} & 只有 \code{dep=1.0}；其余 channel 为 0。\\
+\code{retrieve_k} & 50 & 评测 retrieval config 的 \code{candidate_top_k_before_rerank}。\\
+\code{initial_top_n} & 50 & runtime YAML 与冻结 health。\\
+\code{graph_expand_m} & 200 & runtime YAML 与冻结 health。\\
+\code{final_top_k} & 100 & graph union combined 裁剪与服务返回预算。\\
+\code{query_top_k} & 50 & 评测 protocol；adapter 对服务结果再次切片。\\
+$r$ & 0.15 & runtime YAML。\\
+PPR max iterations & 50 & runtime YAML。\\
+PPR tolerance & $10^{-6}$ & runtime YAML，L1 停止条件。\\
+$\alpha,\beta,\gamma$ & $1,1,0.05$ & runtime YAML 未覆盖，由 \code{GraphConfig} 默认值补全。\\
+\code{preserve_standard_top_k} & 0 & runtime YAML 未覆盖，由 \code{GraphConfig} 默认值补全。\\
+\code{graph_only_slots_after_preserved} & 0 & runtime YAML 未覆盖，由 \code{GraphConfig} 默认值补全。\\
+\code{rerank_graph_union} & true & runtime YAML 与冻结 health。实际 pipeline 在 graph + rerank 路径明确二次调用 reranker。\\
+\code{reranker_required} & true & runtime YAML 与冻结 health；禁止静默 fallback。\\
+\code{rank_fusion} & \code{qwen_ppr_zscore} & runtime YAML、评测 protocol 与冻结 health。\\
+$\lambda$ / \code{ppr_zscore_weight} & 0.005 & runtime YAML；\code{GraphConfig} 默认值也相同。\\
+reranker microbatch & 8 & runtime YAML 与冻结 health；影响吞吐，不改变公式。\\
+retrieval concurrency & 1 & runtime YAML 与冻结 health；影响排队，不改变排序机制。\\
+\bottomrule
+\end{longtable}
+
+\section{关键源码索引}
+
+下表中的行号对应本文撰写时的当前工作树；后续修改源码后应以函数名为主重新定位。
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{5.2cm}>{\raggedright\arraybackslash}p{3.2cm}p{4.7cm}}
+\toprule
+文件 & 函数/大致行号 & 证明内容\\
+\midrule
+\endhead
+\path{src/leansearchv2/pipeline.py} & \code{_compute_scores}, 294--308 & yes/no logits 到 Qwen 概率的公式。\\
+同上 & \code{RetrievalPipeline.search}, 486--536 & 第一次 rerank、graph augmentation、第二次 rerank、fusion、metadata 与返回切片。\\
+同上 & \code{_zscore}, 38--45 & population mean/std、零方差行为。\\
+同上 & \code{apply_qwen_ppr_zscore_fusion}, 48--65 & $f_i=q_i^{(2)}+\lambda z_i$ 与 \code{_position} tie-break。\\
+\path{src/leansearchv2/graph/augment.py} & \code{_seed_distribution}, 35--41 & seed 权重与 reciprocal-rank 边界。\\
+同上 & \code{augment_candidates}, 58--160 & PPR top-$M$、union、min--max、degree penalty、combined 排序与裁剪。\\
+\path{src/leansearchv2/graph/ppr.py} & \code{_seed_vector}, 11--19 & seed 概率归一化与无正质量异常。\\
+同上 & \code{personalized_pagerank_sparse}, 110--139 & sparse PPR、dangling mass、每轮归一化、L1 停止条件。\\
+同上 & \code{top_ppr_nodes}, 142--155 & 只保留正 PPR，按 $(-p_i,i)$ 排序。\\
+\path{src/leansearchv2/graph/config.py} & \code{GraphConfig} & 未显式覆盖的 $\alpha,\beta,\gamma$、preserve/slots 与 fusion weight 默认值。\\
+\path{src/leansearchv2/minif2f_eval/retrieval.py} & \code{LeanSearchQueryTool.search}, 149--204 & graph 服务请求 100 条、adapter 最终只取 50 条。\\
+同上 & \code{_result_payload}, 82--101 & trajectory 保留与丢弃的 metadata 字段。\\
+同上 & \code{format_retrieval_context}, 225 起 & 模型可见字段隐藏所有 scores 和 graph 标签。\\
+\path{configs/lean_imo_basic_retrieval_runtime.yaml} & \code{graph} 区 & 当前 PPR、预算、fusion、reranker required 等运行参数。\\
+\path{artifacts/.../frozen_test_config.json} & \code{health.graph}、\code{protocol.retrieval} & 当前服务/协议 attestation 与源码 fingerprint。\\
+\path{artifacts/graph_standard_real/jixia_merged_graph_dep_only/edge_stats.json} & 全文件 & 图规模、边方向来源和启用的 edge channel。\\
+\bottomrule
+\end{longtable}
+
+\section{结论}
+
+当前 graph search 的核心不是一个单一分数，而是一条有明确阶段边界的候选生成与重排链：
+\[
+\boxed{
+\begin{gathered}
+\text{cuVS top-50}
+\xrightarrow{\text{Qwen rerank }q^{(1)}}
+\text{personalized seeds}
+\xrightarrow{\text{dep-only PPR}}
+p\\
+\xrightarrow{\text{union + min--max + degree penalty}}
+c=\code{combined_score}
+\xrightarrow{\text{crop to 100}}
+\text{Qwen rerank }q^{(2)}\\
+\xrightarrow{\text{population z-score fusion}}
+f=q^{(2)}+0.005z(p)
+\xrightarrow{\text{stable rank}}
+\text{top 50 to query tool}.
+\end{gathered}}
+\]
+
+其中 \code{graph_score} 提供图传播信号，\code{combined_score} 控制候选资格，\code{graph_rerank_score} 提供最终语义主分数，\code{fusion_score} 才决定最后次序。任何把这四者视为同一分数，或把 combined 直接当成最终 rank fusion 的解释，都会与当前源码不符。
+
+\end{document}

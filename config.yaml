@@ -30,6 +30,11 @@ models:
 serve:
   num_gpus: null              # null = use every visible GPU
   gpu_memory_utilization: 0.9
+  device_policy: auto         # auto | single_gpu | multi_gpu
+  max_rerank_batch_size: null
+  max_concurrent_requests: 1
+  request_queue_enabled: false
+  embedding_dtype: null       # set bfloat16 for constrained two-GPU retrieval
 
 # Retriever endpoint consumed by reasoning mode and the prove task.
 # Default points at a locally-running `scripts/serve.sh`.
@@ -76,6 +81,7 @@ reasoning:
   search_top_k: 30            # candidates per sub-query from standard mode
   output_top_k: 100           # final entry list cap returned to caller
   big_loop: 3                 # max PreJudge re-plan iterations
+  branch_budget: 2            # independent branches per query in paper Table 2
   parallelism: 4
   # Per-role LLM profile (must match a key under `llm.*`). Paper used
   # `sonnet` for sketch/judge and `kimi` for filter; override in
@@ -88,6 +94,7 @@ reasoning:
 prove:
   reflection_rounds: 8
   parallelism: 8
+  strict_integrity: false      # opt-in FATE checks; false preserves Table-3 behavior
   prover_max_retries: 3
   verifier_max_retries: 3
   retriever_mode: standard    # standard | reasoning
@@ -100,3 +107,40 @@ prove:
 # with a Gemini 2.5 Pro fallback; only the primary call is wired here.
 informalize:
   llm: openai
+
+# Optional graph-augmented standard-mode postprocessor. Defaults preserve the
+# existing embedding/reranker behavior unless a request sets graph_augment=true.
+# Recommended production candidate-expansion profile is the real Jixia dep-only
+# graph; dep+rev_dep, capped same-module, co-premise, and semantic_kNN remain
+# explicit ablations unless a reranked experiment justifies enabling them.
+graph:
+  graph_augment: false
+  artifact_dir: artifacts/graph_standard_real/jixia_merged_graph_dep_only
+  graph_artifact_dir: artifacts/graph_standard_real/jixia_merged_graph_dep_only
+  graph_edge_profile: dep_only
+  initial_top_n: 200
+  graph_seed_top_n: 200
+  graph_expand_m: 300
+  final_top_k: null
+  preserve_standard_top_k: 10
+  preserve_top_k: 10
+  graph_only_slots_after_preserved: 0
+  restart_probability: 0.15
+  ppr_restart_prob: 0.15
+  max_iterations: 50
+  ppr_max_iter: 50
+  tolerance: 1.0e-6
+  ppr_tol: 1.0e-6
+  alpha: 1.0
+  beta: 1.0
+  gamma: 0.05
+  rerank_graph_union: false
+  reranker_required: false
+  rank_fusion: none
+  ppr_zscore_weight: 0.005
+  edge_weights:
+    dep: 1.0
+    rev_dep: 0.0
+    same_module: 0.0
+    semantic_knn: 0.0
+    co_premise: 0.0

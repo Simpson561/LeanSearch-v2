@@ -84,13 +84,20 @@ class StandardClient:
         rank_fusion: str | None = None,
         return_metadata: bool | None = None,
     ) -> list[list[SearchResult]]:
-        body: dict[str, Any] = {"query": queries, "num_results": top_k, "rerank": rerank}
+        # Always send the treatment bit.  Omitting false would let a server
+        # started from a Graph-enabled config silently apply its own default,
+        # contaminating Standard-vs-Graph experiments that share one service.
+        body: dict[str, Any] = {
+            "query": queries,
+            "num_results": top_k,
+            "rerank": rerank,
+            "graph_augment": bool(graph_augment),
+        }
         if retrieve_k is not None:
             body["retrieve_k"] = retrieve_k
         if return_metadata is not None:
             body["return_metadata"] = return_metadata
         if graph_augment:
-            body["graph_augment"] = True
             if graph_initial_top_n is not None:
                 body["graph_initial_top_n"] = graph_initial_top_n
             if graph_expand_m is not None:
@@ -110,3 +117,17 @@ class StandardClient:
             r = await client.get(f"{self.url}/health")
             r.raise_for_status()
             return r.json()
+
+    async def graph_expand(
+        self, *, seeds: list[str], intent: str, max_hops: int, top_k: int
+    ) -> dict[str, Any]:
+        body = {
+            "seeds": seeds,
+            "intent": intent,
+            "max_hops": max_hops,
+            "top_k": top_k,
+        }
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.post(f"{self.url}/graph_expand", json=body)
+            response.raise_for_status()
+            return dict(response.json())

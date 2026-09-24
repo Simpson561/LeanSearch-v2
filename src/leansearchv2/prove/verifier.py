@@ -49,10 +49,12 @@ class LeanInteractVerifier(Verifier):
         project_dir: str | None = None,
         lean_version: str | None = None,
         memory_hard_limit_mb: int | None = None,
+        auto_build_project: bool = True,
     ) -> None:
         self.project_dir = project_dir
         self.lean_version = lean_version
         self.memory_hard_limit_mb = memory_hard_limit_mb
+        self.auto_build_project = auto_build_project
         self._server = None
         self._lock = asyncio.Lock()
 
@@ -66,7 +68,10 @@ class LeanInteractVerifier(Verifier):
                 "lean-interact not installed. Run `pip install -e '.[lean]'` and ensure elan/lake are on PATH."
             ) from e
         if self.project_dir:
-            project = LocalProject(directory=self.project_dir)
+            project = LocalProject(
+                directory=self.project_dir,
+                auto_build=self.auto_build_project,
+            )
         elif self.lean_version:
             project = TempRequireProject(lean_version=self.lean_version, require="mathlib")
         else:
@@ -78,13 +83,26 @@ class LeanInteractVerifier(Verifier):
         self._server = LeanServer(cfg)
 
     async def verify(self, code: str, timeout_s: int = 600) -> VerifyResult:
-        await self._ensure_server()
         from lean_interact import Command
 
         async with self._lock:
-            response = await asyncio.to_thread(
-                self._server.run, Command(cmd=code), timeout=timeout_s
-            )
+            await self._ensure_server()
+            try:
+                response = await asyncio.to_thread(
+                    self._server.run, Command(cmd=code), timeout=timeout_s
+                )
+            except BaseException:
+                # A timed-out or crashed REPL process cannot safely serve the
+                # queued candidates. Reset it while holding the lock so the
+                # next caller starts a fresh server instead of inheriting the
+                # failure. Preserve cancellation/exception semantics.
+                try:
+                    if self._server is not None:
+                        self._server.kill()
+                except Exception:
+                    pass
+                self._server = None
+                raise
         messages = getattr(response, "messages", []) or []
         sorries = getattr(response, "sorries", []) or []
         errors = [m for m in messages if getattr(m, "severity", "") == "error"]
@@ -95,8 +113,12 @@ class LeanInteractVerifier(Verifier):
             return VerifyResult(complete=True, error_msg="", has_sorry=False, raw=getattr(response, "model_dump", lambda: None)())
         err_parts: list[str] = []
         for m in errors:
-            pos = getattr(m, "pos", None)
-            line = f"line {pos.line}" if pos and hasattr(pos, "line") else ""
+            pos = getattr(m, "start_pos", None) or getattr(m, "pos", None)
+            line_number = pos.get("line") if isinstance(pos, dict) else getattr(pos, "line", None)
+            line = f"line {line_number}" if line_number is not None else ""
+            column = pos.get("column") if isinstance(pos, dict) else getattr(pos, "column", None)
+            if line and column is not None:
+                line += f", column {column}"
             err_parts.append(f"[{line}] {getattr(m, 'data', '')}".strip())
         if has_sorry and not errors:
             err_parts.append("Proof still contains `sorry`.")
@@ -116,11 +138,11 @@ class LeanInteractVerifier(Verifier):
             self._server = None
 
 
-def extract_lean_code(text: str) -> str:
+def extract_lean_code(text: str, *, preserve_indentation: bool = False) -> str:
     """Pull the *last* lean4 code block out of an LLM response."""
     import re
 
-    blocks = re.findall(r"```(?:lean4?|Lean4?)?\s*\n(.*?)```", text, flags=re.DOTALL)
+    blocks = re.findall(r"```(?:lean4?|Lean4?)?[ \t]*\r?\n(.*?)```", text, flags=re.DOTALL)
     if not blocks:
-        return text.strip()
-    return blocks[-1].strip()
+        return text.strip("\r\n") if preserve_indentation else text.strip()
+    return blocks[-1].strip("\r\n") if preserve_indentation else blocks[-1].strip()
